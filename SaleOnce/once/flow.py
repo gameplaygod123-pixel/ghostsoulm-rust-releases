@@ -221,8 +221,6 @@ class Session:
         while time.monotonic()<deadline:
             im=self.shot(1)
             amount=read_gold(im)
-            if amount is not None and amount!=balance:
-                raise Halt('ยอดทองเปลี่ยนระหว่างเลือกรายการ ห้ามซื้อเพิ่ม')
             reason=buyer.mismatch(im,'listing',k) if amount==balance else 'balance'
             if not reason:
                 stable+=1
@@ -231,7 +229,7 @@ class Session:
                 self.pause(.14)
                 continue
             stable=0
-            if attempts<2 and time.monotonic()>=refresh and s.listing_open(im):
+            if reason!='balance' and attempts<2 and time.monotonic()>=refresh and s.listing_open(im):
                 attempts+=1
                 self.record('refresh',kind=k,field=reason,attempt=attempts)
                 self.emit(f'จอ 1 ตรวจ {reason} ไม่ผ่าน • รีเฟรช {attempts}/2')
@@ -239,38 +237,64 @@ class Session:
                 refresh=time.monotonic()+3.5
             self.pause(.25)
         im.save(self.log/f'offer-{k}-{time.time_ns()}.png')
+        if reason=='balance':
+            self.record('offer_balance_timeout',kind=k,expected=balance,observed=amount)
+            raise Halt(f'ยอดทองก่อนซื้อไม่ตรง • รอ {balance:,} อ่านได้ {amount} ห้ามซื้อเพิ่ม')
         raise Halt(f'จอ 1 แถวแรกตรวจไม่ผ่าน ({reason}) • รีเฟรช {attempts} ครั้ง หยุดก่อนซื้อ')
 
     def settle(self,k,ordinal,before):
-        deadline=time.monotonic()+25
+        # A confirmation is irreversible. Observe the existing purchase for
+        # the entire settlement window; never resubmit or refresh here.
+        key=(k,ordinal)
+        if key in self.receipts:
+            raise Halt('ผลยืนยันซ้ำ')
+        started=time.monotonic()
+        deadline=started+25
         dismiss=0
         again=0
         good=0
         after=before-s.COST
+        last_readable=None
+        irregular=0
+        im=None
         while time.monotonic()<deadline:
             im=self.shot(1)
             now=time.monotonic()
-            if s.reward(im) and dismiss<4 and now>=again:
-                self.tap(1,500,166,.5)
-                dismiss+=1
-                again=time.monotonic()+1.6
+            if s.reward(im):
                 good=0
+                if dismiss<4 and now>=again:
+                    self.tap(1,500,166,.5)
+                    dismiss+=1
+                    again=time.monotonic()+1.6
+                else:
+                    self.pause(.27)
                 continue
             current=read_gold(im) if s.listing_open(im) else None
+            if current is not None:
+                last_readable=current
             if current is not None and current not in (before,after):
-                raise Halt('ยอดทองหลังยืนยันไม่ตรงกับราคา หยุดตรวจสอบโดยไม่ซื้อซ้ำ')
+                irregular+=1
+                if irregular==1:
+                    self.record('balance_pending',kind=k,ordinal=ordinal,before=before,
+                                expected=after,observed=current,elapsed=round(now-started,3))
+                    im.save(self.log/f'balance-pending-{k}-{ordinal}.png')
+                    self.emit(f'กอง {ordinal} • อ่านได้ {current:,} รอยอด {after:,} นิ่ง โดยไม่กดซื้อซ้ำ')
             good=good+1 if current==after else 0
             if good>=2:
-                key=(k,ordinal)
-                if key in self.receipts:
-                    raise Halt('ผลยืนยันซ้ำ')
+                self.check()
                 self.receipts.add(key)
-                self.record('paid',kind=k,ordinal=ordinal,before=before,after=after)
+                self.record('paid',kind=k,ordinal=ordinal,before=before,after=after,
+                            elapsed=round(now-started,3),irregular_frames=irregular)
                 im.save(self.log/f'paid-{k}-{ordinal}.png')
                 return
             self.pause(.27)
-        im.save(self.log/f'unsettled-{k}-{ordinal}.png')
-        raise Halt('ยังตรวจยอดหลังซื้อไม่ได้ หยุดโดยไม่กดยืนยันซ้ำ')
+        if im is not None:
+            im.save(self.log/f'unsettled-{k}-{ordinal}.png')
+        self.record('payment_unverified',kind=k,ordinal=ordinal,before=before,expected=after,
+                    observed=last_readable,irregular_frames=irregular)
+        last='อ่านไม่ได้' if last_readable is None else f'{last_readable:,}'
+        raise Halt(f'กอง {ordinal} • รอยอดหลังซื้อ 25 วินาทีแล้ว ก่อนซื้อ {before:,} '
+                   f'ต้องเหลือ {after:,} ล่าสุด {last} • หยุดโดยไม่กดยืนยันซ้ำ')
 
     def buy_one(self,k,ordinal):
         if len(self.receipts)>=len(self.confirmed) or (len(self.receipts)+1)*s.COST>self.budget:

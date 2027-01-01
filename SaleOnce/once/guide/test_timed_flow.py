@@ -113,7 +113,7 @@ class TimedControlTests(unittest.TestCase):
         b.frame=buyer_image('listing',2)
         with patch('seller.reward',side_effect=[True,True,False,False,False,False]), \
              patch('seller.listing_open',return_value=True), \
-             patch('flow.read_gold',side_effect=[None,155778,155778,150778,150778]):
+             patch('flow.read_gold',side_effect=[None,155778,150778,150778]):
             b.settle(2,6,155778)
         self.assertEqual(b.receipts,{(2,6)})
         self.assertEqual(b.taps,[(1,500,166)])
