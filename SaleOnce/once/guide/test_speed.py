@@ -1,0 +1,127 @@
+"""Exercise accelerated UI polling without any device or purchase access."""
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import sys
+import unittest
+from unittest.mock import patch
+from PIL import Image
+
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from test_timed_flow import ClockSession, Halt, panel, buyer_image
+import seller
+
+class FastChecks(unittest.TestCase):
+    def setUp(self):
+        stack=ExitStack()
+        self.addCleanup(stack.close)
+        self.b=b=ClockSession(Path(stack.enter_context(TemporaryDirectory())))
+        stack.enter_context(patch('time.monotonic',side_effect=lambda:b.elapsed))
+        b.start=25000
+        b.budget=seller.COST
+        b.confirmed={(2,2)}
+
+    def test_slow_popups_still_need_two_matching_frames_and_final_recheck(self):
+        b=self.b
+        images={s:buyer_image(s,2).resize((960,540),Image.Resampling.BOX)
+                for s in ('listing','purchase','confirm')}
+        wrong=buyer_image('purchase',3).resize((960,540),Image.Resampling.BOX)
+        frames=[images['listing']]*2 + [images['listing'],images['purchase'],wrong,
+                images['purchase'],images['purchase'],images['purchase'],
+                images['confirm'],images['confirm'],images['confirm']]
+        seen=[]
+        def next_frame(n):
+            seen.append(len(b.taps))
+            return frames.pop(0)
+        with patch.object(b,'shot',side_effect=next_frame),patch('flow.read_gold',return_value=b.start), \
+             patch.object(b,'settle') as settle:
+            b.buy_one(2,1)
+        self.assertFalse(frames)
+        self.assertEqual(seen,[0,0,1,1,1,1,1,2,2,2,2])
+        self.assertEqual(b.taps,[(1,500,166),(1,697,465),(1,545,450)])
+        settle.assert_called_once_with(2,1,b.start)
+
+    def test_dialog_changed_just_before_payment(self):
+        b=self.b
+        stages=['listing']*2+['purchase']*2+['confirm']*2
+        frames=[buyer_image(x,2) for x in stages]+[buyer_image('confirm',4)]
+        with patch.object(b,'shot',side_effect=frames),patch('flow.read_gold',return_value=b.start):
+            with self.assertRaises(Halt):b.buy_one(2,1)
+        self.assertFalse(b.sent)
+        self.assertNotIn((1,545,450),b.taps)
+
+    def test_matching_listing_cannot_skip_unstable_balance(self):
+        b=self.b
+        b.frame=buyer_image('listing',2)
+        b.receipts.add((2,1))
+        with patch('flow.read_gold',side_effect=[21192,20000,21192,20000,20000]) as gold:
+            b.wait_offer(2,20000)
+        self.assertEqual(gold.call_count,5)
+        self.assertFalse(b.taps)
+
+    def test_visible_market_row_is_not_a_late_reward(self):
+        b=self.b
+        b.frame=buyer_image('listing',2)
+        b.receipts.add((2,1))
+        with patch('flow.read_gold',side_effect=[None,20000,20000]), \
+             patch('seller.reward',return_value=True),patch('seller.listing_open',return_value=True):
+            b.wait_offer(2,20000)
+        self.assertFalse(b.taps)
+
+    def test_late_overlay_dismissed_once_before_reading_new_price(self):
+        b=self.b
+        b.frame=buyer_image('listing',2)
+        b.receipts.add((2,1))
+        with patch('flow.read_gold',side_effect=[None,None,20000,20000]), \
+             patch('seller.reward',return_value=True),patch('seller.listing_open',return_value=False):
+            b.wait_offer(2,20000)
+        self.assertEqual(b.taps,[(1,500,166)])
+
+    def test_no_refresh_before_debit_or_when_row_already_gone(self):
+        b=self.b
+        b.open_rows={2:(4,2)}
+        b.frame=panel((4,2))
+        b.reconcile()
+        b.frame=panel((4,))
+        b.reconcile(paid=2)
+        self.assertFalse(b.taps)
+        self.assertEqual(b.open_rows,{2:(4,)})
+
+    def test_stale_seller_refreshes_only_relevant_verified_rows(self):
+        b=self.b
+        b.open_rows={2:(4,2),3:(4,)}
+        stale,changed=panel((4,2)),panel((4,))
+        def shot(n):
+            if n==3 or b.elapsed>=.45:return changed
+            return stale
+        with patch.object(b,'shot',side_effect=shot):
+            b.reconcile(paid=2)
+        self.assertEqual(b.taps,[(2,445,512)])
+        self.assertEqual(b.open_rows,{2:(4,),3:(4,)})
+        self.assertGreaterEqual(b.elapsed,.55)
+        self.assertLess(b.elapsed,1)
+
+    def test_incomplete_frame_blocks_refresh(self):
+        b=self.b
+        b.open_rows={2:(4,2),3:(4,)}
+        stale,changed=panel((4,2)),panel((4,))
+        unknown=Image.new('RGB',(960,540))
+        def shot(n):
+            if b.elapsed<.21:return stale if n==2 else unknown
+            return changed
+        with patch.object(b,'shot',side_effect=shot):
+            b.reconcile(paid=2)
+        self.assertFalse(b.taps)
+        self.assertEqual(b.open_rows,{2:(4,),3:(4,)})
+
+    def test_one_round_waits_for_seller_after_refresh(self):
+        b=self.b
+        before,after=panel((2,)),panel(())
+        with patch.object(b,'shot',side_effect=lambda n:before if b.elapsed<.35 else after):
+            self.assertEqual(b.seller_progress(2,{2},1),set())
+        self.assertEqual(b.taps,[(2,445,512)])
+        self.assertGreaterEqual(b.elapsed,.35)
+        self.assertLess(b.elapsed,.8)
+
+if __name__=='__main__':
+    unittest.main()

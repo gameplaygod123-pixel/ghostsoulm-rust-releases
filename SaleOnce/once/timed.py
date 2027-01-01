@@ -2,7 +2,7 @@
 from collections import deque
 import time
 from balance import read_gold
-from flow import Session, Halt
+from flow import Session, Halt, BUY_POLL, SELL_POLL
 import seller as s
 import buyer
 
@@ -37,7 +37,7 @@ class TimedSession(Session):
             if paid is not None: raise Halt('ไม่พบรายการขายที่ตรงกับยอดซื้อ')
             return
         deadline=time.monotonic()+17
-        refresh=time.monotonic()+1
+        refresh=0
         attempts=0
         candidate=None
         while True:
@@ -71,16 +71,19 @@ class TimedSession(Session):
                 for n in unknown or watched:
                     self.shot(n).save(self.log/f'unresolved-{n}.png')
                 raise Halt('รายการฝั่งขายไม่ตรงยอดจ่าย หยุดโดยไม่กดยืนยันใหม่')
-            if candidate is None and attempts<2 and now>=refresh:
+            # Refresh stale seller panels together only after a verified
+            # debit. One shared poll replaces sleeping inside every worker.
+            if (paid is not None and not missing and not unknown
+                    and attempts<2 and now>=refresh):
                 def update(n):
                     im=self.shot(n)
                     if s.sell_tab(s.frame(im)) and s.listings(im)==self.open_rows[n]:
-                        self.tap(n,445,512,.35)
+                        self.tap(n,445,512,0)
                 refresh_ids=[n for n in watched if paid in self.open_rows[n]]
                 if refresh_ids: self.parallel(refresh_ids,update)
                 attempts+=1
-                refresh=time.monotonic()+4
-            self.pause(.22)
+                refresh=time.monotonic()+3
+            self.pause(SELL_POLL if candidate is not None or attempts<2 else .25)
 
     def check_funds(self):
         expected=self.start-len(self.receipts)*s.COST
@@ -131,14 +134,16 @@ class TimedSession(Session):
             self.search(k)
             self.wait(1,lambda im:buyer.matches(im,'search',k) and s.search_enabled(im),
                       'ปุ่มรายการขาย',10,2)
-            self.tap(1,872,166,.65)
+            self.tap(1,872,166,BUY_POLL)
             self.current=k
         self.reconcile()
+        started=time.monotonic()
         self.record('buying',kind=k)
         ordinal=1+sum(kind==k for kind,_ in self.receipts)
         self.buy_one(k,ordinal)
         self.reconcile(paid=k)
-        self.emit(f'{s.NAMES[k]} • ตรวจยอดและรายการขายแล้ว {ordinal} กอง • รวม {len(self.receipts)*s.SIZE} กล่อง')
+        self.emit(f'{s.NAMES[k]} • ตรวจยอดและรายการขายแล้ว {ordinal} กอง • รวม {len(self.receipts)*s.SIZE} กล่อง'
+                  f' • กองนี้ {time.monotonic()-started:.1f} วินาที')
         if left==1:
             self.queue.popleft()
             self.current=None
