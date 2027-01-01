@@ -16,6 +16,10 @@ import seller as s
 # These are polling intervals, not deadlines. Require fresh captures every time.
 BUY_POLL = .08
 SELL_POLL = .10
+MAX_SELLERS = 9
+# Re-read between attempts. Keep a late third chance if the game throttles
+# the first two refreshes. Never touch the buy button while reconciling.
+SELL_REFRESH_DELAYS = (1.35, 1.65, float('inf'))
 
 class Halt(RuntimeError):
     pass
@@ -97,7 +101,9 @@ class Session:
                         first_error.append(exc)
                     self.stop.set()
                 raise
-        with ThreadPoolExecutor(max_workers=min(4,len(ids))) as pool:
+        # Each emulator has its own SDK process and lock. A pool smaller than
+        # the group leaves sellers queued behind other sellers' receipt waits.
+        with ThreadPoolExecutor(max_workers=min(MAX_SELLERS,len(ids))) as pool:
             pending={pool.submit(guarded,n):n for n in ids}
             result={}
             for job in as_completed(pending):
@@ -198,6 +204,11 @@ class Session:
         self.check()
         if not expected(self.shot(n)):
             raise Halt(f'จอ {n} หน้าต่างยืนยันเปลี่ยนไป')
+        self._submit(n,key)
+
+    def _submit(self,n,key):
+        if not self.live:
+            raise Halt('โหมดตรวจไม่ส่งคำสั่งซื้อหรือขาย')
         with self.lock:
             self.check()
             if key in self.sent:
@@ -210,7 +221,28 @@ class Session:
         return s.listed(im,k)
 
     def list_one(self,n,k):
-        self.once(n,(k,n),lambda im:s.preview(im)==k)
+        self.list_group([n],k)
+
+    def list_group(self,group,k):
+        if not self.live:
+            raise Halt('โหมดตรวจไม่ส่งคำสั่งซื้อหรือขาย')
+        group=sorted(group)
+        if (not group or k not in s.NAMES or len(set(group))!=len(group)
+                or any(n not in range(2,11) or (k,n) in self.sent for n in group)):
+            raise Halt('จอหรือชนิดหีบไม่ถูกต้อง หรือมีการยืนยันไปแล้ว')
+        def validate(n):
+            if s.preview(self.shot(n))!=k:
+                raise Halt(f'จอ {n} ป๊อปอัปขายเปลี่ยนก่อนยืนยัน')
+        # The last preview check is a group barrier. No seller may submit
+        # while another screen is still being validated, including screen 10.
+        for _ in range(2):
+            self.parallel(group,validate)
+        started=time.monotonic()
+        self.parallel(group,lambda n:self._post_listing(n,k))
+        return started
+
+    def _post_listing(self,n,k):
+        self._submit(n,(k,n))
         # A slow post-confirm frame is not evidence that a tap failed.
         im=self.wait(n,lambda a:self.registered(n,k,a),'รายการหลังลงขาย (จะไม่กดยืนยันซ้ำ)',30,2)
         im.save(self.log/f'listed-{k}-{n}.png')
@@ -269,10 +301,14 @@ class Session:
         after=before-s.COST
         last_readable=None
         irregular=0
+        notified=False
         im=None
         while time.monotonic()<deadline:
             im=self.shot(1)
             now=time.monotonic()
+            if not notified and now-started>=3:
+                self.emit(f'กอง {ordinal} • รอยอดหลังซื้อ {after:,} ทอง • ยังไม่ซื้อกองถัดไป')
+                notified=True
             if s.reward(im):
                 good=0
                 if dismiss<4 and now>=again:
@@ -291,7 +327,6 @@ class Session:
                     self.record('balance_pending',kind=k,ordinal=ordinal,before=before,
                                 expected=after,observed=current,elapsed=round(now-started,3))
                     im.save(self.log/f'balance-pending-{k}-{ordinal}.png')
-                    self.emit(f'กอง {ordinal} • อ่านได้ {current:,} รอยอด {after:,} นิ่ง โดยไม่กดซื้อซ้ำ')
             good=good+1 if current==after else 0
             if good>=2:
                 self.check()
@@ -347,15 +382,17 @@ class Session:
             if time.monotonic()>=deadline:
                 raise Halt('จำนวนรายการฝั่งขายไม่ตรงยอดที่จ่าย หยุดก่อนซื้อเพิ่ม')
             if (received and not gone and 'unknown' not in rows.values()
-                    and attempts<2 and time.monotonic()>=refresh):
+                    and attempts<len(SELL_REFRESH_DELAYS) and time.monotonic()>=refresh):
                 def update(n):
                     im=self.shot(n)
                     if s.listed(im,k):
                         self.tap(n,445,512,0)
-                self.parallel(still_open,update)
+                        return True
+                sent=self.parallel(still_open,update)
+                refresh=time.monotonic()+SELL_REFRESH_DELAYS[attempts]
                 attempts+=1
-                refresh=time.monotonic()+3
-            self.pause(SELL_POLL if attempts<2 else .25)
+                self.record('seller_refresh',kind=k,attempt=attempts,sellers=[n for n in sent if sent[n]])
+            self.pause(SELL_POLL if attempts<len(SELL_REFRESH_DELAYS) else .25)
 
     def run(self,approved,*,on_event=None):
         """Report durable events to a thread-safe observer for this run only."""
@@ -388,10 +425,7 @@ class Session:
             self.search(k)
             if read_gold(self.shot(1))!=self.start-len(self.receipts)*s.COST:
                 raise Halt('ยอดทองจอ 1 เปลี่ยนก่อนลงขาย')
-            for n in group:
-                if s.preview(self.shot(n))!=k:
-                    raise Halt(f'จอ {n} ป๊อปอัปเปลี่ยนก่อนเริ่มชุด')
-            self.parallel(group,lambda n:self.list_one(n,k))
+            self.list_group(group,k)
             confirmed_at=time.time()
             wait_seconds=60
             self.record('waiting',kind=k,sellers=group,confirmed_at_epoch=confirmed_at,

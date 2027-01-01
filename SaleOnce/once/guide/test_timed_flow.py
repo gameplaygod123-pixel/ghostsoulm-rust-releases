@@ -123,7 +123,7 @@ class TimedControlTests(unittest.TestCase):
         b.open_rows={2:(2,)}
         preview=seller_image('sell3')
         old,new=panel((2,)),panel((3,2))
-        with patch.object(b,'shot',side_effect=[preview,old,old,old,new,new]):
+        with patch.object(b,'shot',side_effect=[preview,preview,old,old,old,new,new]):
             b.list_one(2,3)
         self.assertEqual(b.taps,[(2,545,450)])
         self.assertEqual(b.confirmed,{(3,2)})

@@ -138,7 +138,7 @@ def run(home,args,*,dry=False):
             options=dict(live=not dry,stop=stop,folder=home/'scratch/sale_history')
             if opts.scheduled:
                 session=TimedSession(devices,emit,gap=opts.gap,**options)
-                emit(f'ขายตามเวลา • เว้น {opts.gap} วินาที • ตรวจยอดทองและรายการขายทุกกอง')
+                emit(f'ขายตามเวลา • เว้นอย่างน้อย {opts.gap} วินาที • ซื้อชุดที่พร้อมให้ครบ • ตรวจทุกกอง')
             else:
                 session=Session(devices,emit,**options)
             plan=session.scan()

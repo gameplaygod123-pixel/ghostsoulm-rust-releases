@@ -1,10 +1,14 @@
-"""Timed sales. Interleave batches only at verified receipt boundaries."""
+"""Timed sales. Keep the seller panels available for a whole buying batch."""
 from collections import deque
 import time
 from balance import read_gold
-from flow import Session, Halt, BUY_POLL, SELL_POLL
+from flow import Session, Halt, BUY_POLL, SELL_POLL, SELL_REFRESH_DELAYS
 import seller as s
 import buyer
+
+# Nine independent editors now run together, taking about one editor's
+# duration. This is a head start, not a deadline for slow devices.
+PREPARE_LEAD = 5
 
 
 class TimedSession(Session):
@@ -36,7 +40,8 @@ class TimedSession(Session):
         if not watched:
             if paid is not None: raise Halt('ไม่พบรายการขายที่ตรงกับยอดซื้อ')
             return
-        deadline=time.monotonic()+17
+        started=time.monotonic()
+        deadline=started+17
         refresh=0
         attempts=0
         candidate=None
@@ -61,7 +66,8 @@ class TimedSession(Session):
                 if candidate==n:
                     self.open_rows[n]=rows[n]
                     self.record('seller_check',kind=paid,cleared=[n],
-                                remaining=sum(paid in row for row in self.open_rows.values()))
+                                remaining=sum(paid in row for row in self.open_rows.values()),
+                                refreshes=attempts,elapsed=round(time.monotonic()-started,3))
                     return
                 candidate=n
             else:
@@ -74,16 +80,19 @@ class TimedSession(Session):
             # Refresh stale seller panels together only after a verified
             # debit. One shared poll replaces sleeping inside every worker.
             if (paid is not None and not missing and not unknown
-                    and attempts<2 and now>=refresh):
+                    and attempts<len(SELL_REFRESH_DELAYS) and now>=refresh):
                 def update(n):
                     im=self.shot(n)
                     if s.sell_tab(s.frame(im)) and s.listings(im)==self.open_rows[n]:
                         self.tap(n,445,512,0)
+                        return True
                 refresh_ids=[n for n in watched if paid in self.open_rows[n]]
-                if refresh_ids: self.parallel(refresh_ids,update)
+                sent=self.parallel(refresh_ids,update)
+                refresh=time.monotonic()+SELL_REFRESH_DELAYS[attempts]
                 attempts+=1
-                refresh=time.monotonic()+3
-            self.pause(SELL_POLL if candidate is not None or attempts<2 else .25)
+                self.record('seller_refresh',kind=paid,attempt=attempts,
+                            sellers=[n for n in sent if sent[n]],elapsed=round(time.monotonic()-started,3))
+            self.pause(SELL_POLL if candidate is not None or attempts<len(SELL_REFRESH_DELAYS) else .25)
 
     def check_funds(self):
         expected=self.start-len(self.receipts)*s.COST
@@ -97,6 +106,7 @@ class TimedSession(Session):
         screens=[n for n,c in self.stock.items() if c==count]
         self.reconcile()
         self.check_funds()
+        self.record('wave_start',sellers=screens)
         self.emit('รอไอคอนหีบชัดและตรวจป๊อปอัปขาย • จอ '+', '.join(map(str,screens)))
         kinds=self.parallel(screens,self.prepare)
         for k in sorted(set(kinds.values())):
@@ -111,12 +121,7 @@ class TimedSession(Session):
                 self.emit(f'{s.NAMES[k]} • เตรียมครบ {len(group)} จอ • รอยืนยัน {remaining:.1f} วินาที')
                 self.pause(remaining)
             self.check_funds()
-            # Validate every pending dialog again before the first irreversible tap.
-            for n in group:
-                if s.preview(self.shot(n))!=k:
-                    raise Halt(f'จอ {n} ป๊อปอัปขายเปลี่ยนก่อนยืนยัน')
-            started=time.monotonic()
-            self.parallel(group,lambda n:self.list_one(n,k))
+            started=self.list_group(group,k)
             self.next_sale=started+self.gap
             for n in group:
                 self.stock[n]-=1
@@ -163,16 +168,23 @@ class TimedSession(Session):
         if not 0<self.budget<=self.start:
             raise Halt('ไม่พบกองใหม่หรือมีทองไม่พอ')
         self.open_rows={n:() for n in stock}
+        deferred=False
         while any(self.stock.values()) or self.queue:
             self.check()
             now=time.monotonic()
-            # Allow time for 9 editors, without interrupting a final confirmation.
-            prepare_at=self.next_sale-12 if any(self.stock.values()) else float('inf')
+            prepare_at=self.next_sale-PREPARE_LEAD if any(self.stock.values()) else float('inf')
             buy_at=self.queue[0][2] if self.queue else float('inf')
-            if now>=prepare_at:
-                self.offer_wave()
-            elif now>=buy_at:
+            # The seller editor hides pending rows. Finish the current batch
+            # without interruption, but take an overdue sale before beginning
+            # the NEXT batch to overlap its 60s market delay with buying.
+            if now>=buy_at and (self.current is not None or now<prepare_at):
+                if now>=prepare_at and not deferred:
+                    self.emit('ซื้อชุดปัจจุบันให้ครบก่อนเตรียมขายชุดถัดไป')
+                    deferred=True
                 self.receive()
+            elif now>=prepare_at:
+                deferred=False
+                self.offer_wave()
             else:
                 self.pause(min(prepare_at,buy_at)-now)
         if (len(self.receipts)*s.COST!=self.budget or len(self.receipts)!=len(self.confirmed)
