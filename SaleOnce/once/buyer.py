@@ -19,9 +19,10 @@ _BOXES = {
     },
     "listing": {
         "sort": (434, 94, 590, 128),
+        # The quantity sits inside the icon. Report the specific field first.
+        "qty": (210, 173, 225, 191),
         "icon": (175, 141, 226, 193),
         "name": (227, 143, 427, 192),
-        "qty": (210, 173, 225, 191),
         "total": (437, 149, 590, 188),
         "unit": (604, 149, 754, 188),
     },
@@ -79,10 +80,17 @@ def matches(image: Image.Image, stage: str, kind: int) -> bool:
     Search only verifies the item. Balance and successful settlement must
     be checked separately by the caller.
     """
-    if (not isinstance(image, Image.Image) or image.size not in (_NATIVE, _FULL)
-            or type(kind) is not int or kind not in (2, 3, 4)
-            or not isinstance(stage, str) or stage not in _BOXES):
-        return False
+    return mismatch(image, stage, kind) == ""
+
+
+def mismatch(image: Image.Image, stage: str, kind: int) -> str:
+    """Return the first failed field, or an empty string for a complete match."""
+    if not isinstance(image, Image.Image) or image.size not in (_NATIVE, _FULL):
+        return "image"
+    if type(kind) is not int or kind not in (2, 3, 4):
+        return "kind"
+    if not isinstance(stage, str) or stage not in _BOXES:
+        return "stage"
     native = image.size == _NATIVE
     # A native capture or a downsampled archival capture must use a single
     # consistent reconstruction for all fields of the same screenshot.
@@ -94,7 +102,7 @@ def matches(image: Image.Image, stage: str, kind: int) -> bool:
             if not native:
                 region = image.crop((2*x, 2*y, 2*right, 2*bottom)).convert("RGB")
                 if not _same(np.asarray(region, dtype=np.int16), full):
-                    return False
+                    return field
                 continue
             region = image.crop((x-_PAD, y-_PAD, right+_PAD, bottom+_PAD)).convert("RGB")
             if direct:
@@ -105,7 +113,7 @@ def matches(image: Image.Image, stage: str, kind: int) -> bool:
                 sample = np.asarray(region, dtype=np.int16)[4:-4, 4:-4]
                 modes = {m for m in modes if _same(sample, reduced[m])}
             if not direct and not modes:
-                return False
+                return field
     except (OSError, ValueError):
-        return False
-    return True
+        return field
+    return ""

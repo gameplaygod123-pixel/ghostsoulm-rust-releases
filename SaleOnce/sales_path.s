@@ -2,7 +2,8 @@
 # The owned PathBuf just returned by current_exe is moved to Command
 # instead of duplicating its allocation and freeing the original.
 # rdi=capacity, r14=bytes, r12=len, r15=args. Preserve the original
-# launch path except for [trade, --gap, value, --serial, ...].
+# launch path except for the two trade modes. Both are validated by the
+# dedicated worker, including the timed option placed before --serial.
 .text
     mov r13, r14
     cmp r12, 26
@@ -15,8 +16,6 @@
     cmp dword ptr [rax], 0x64617274        # trad
     jne keep
     cmp byte ptr [rax + 4], 0x65           # e
-    jne keep
-    cmp qword ptr [r15 + 88], 8            # --serial, not --scheduled
 keep:
     .org 49, 0x90
     mov qword ptr [rsp + 0x100], rdi

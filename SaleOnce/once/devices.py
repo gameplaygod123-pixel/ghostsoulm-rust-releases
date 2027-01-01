@@ -137,7 +137,8 @@ def _invoke(lib, handle, op, args, buffer):
             raise ValueError("Tap must be a native 960x540 coordinate")
         _ok(lib.nemu_input_event_touch_down(handle, 0, x, y), "touch down")
         try:
-            time.sleep(0.045)
+            # Cover a full frame even on a throttled 15 fps emulator.
+            time.sleep(0.075)
         finally:
             _ok(lib.nemu_input_event_touch_up(handle, 0), "touch up")
     elif op == "text":
@@ -152,11 +153,12 @@ def _invoke(lib, handle, op, args, buffer):
 
 def _serve(pipe, root, index):
     try:
-        # The SDK prints instance identifiers to stdout. Only the parent
-        # process should send progress messages to the desktop.
+        # Renderer workers report failures over the pipe. Keep the SDK's
+        # raw tap coordinates and instance identifiers out of the UI log.
         import os
         with open(os.devnull, 'wb') as sink:
             os.dup2(sink.fileno(), 1)
+            os.dup2(sink.fileno(), 2)
         lib = _load(root)
         handle = lib.nemu_connect(str(root), index)
         if handle in (0, -1):

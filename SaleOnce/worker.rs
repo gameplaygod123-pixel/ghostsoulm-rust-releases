@@ -1,11 +1,11 @@
-//! Desktop helper for the verified full-sale command only.
+//! Desktop helper for the verified single-round and timed sale commands.
 use std::{env,fs,io,process::{Command,Stdio,ExitCode},os::windows::process::CommandExt};
 
 fn work() -> io::Result<i32> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args.get(0).and_then(|a| a.to_str())!=Some("--worker") ||
        args.get(1).and_then(|a| a.to_str())!=Some("trade") {
-        eprintln!("เปิดงานผ่านปุ่มขายรอบเดียวใน Ghost Soul M");
+        eprintln!("เปิดงานผ่านแท็บขายกล่องใน Ghost Soul M");
         return Ok(2)
     }
     let home=env::current_exe()?.parent().unwrap().to_path_buf();

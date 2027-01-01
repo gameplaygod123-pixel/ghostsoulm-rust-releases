@@ -42,8 +42,8 @@ def sources():
         if not matches:
             raise ValueError(f"Missing release input {pattern}")
         paths.update(matches)
-    for name in ("once/desktop_worker.py", "once/flow.py", "once/devices.py",
-                 "once/guide/test_portable.py", "bundle/src/main.rs"):
+    for name in ("once/desktop_worker.py", "once/flow.py", "once/devices.py", "once/timed.py",
+                 "once/guide/test_portable.py", "once/guide/test_timed_flow.py", "bundle/src/main.rs"):
         if BASE / name not in paths:
             raise ValueError(f"Missing {name}")
     return {p.relative_to(BASE).as_posix(): checked_file(p) for p in sorted(paths)}
@@ -75,7 +75,7 @@ def write_zip(target, entries):
 
 
 def build_bundle(source, work, offline):
-    for script in ("build-runtime.smoke.py", "once/guide/test_portable.py", "once/guide/test_desktop.py"):
+    for script in ("build-runtime.smoke.py", *sorted((BASE/"once/guide").glob("test_*.py"))):
         subprocess.run([checked_file(PYTHON), "-I", "-B", "-X", "utf8", "-u", BASE / script],
                        cwd=BASE, check=True, timeout=180)
     release = desktop.build(False)

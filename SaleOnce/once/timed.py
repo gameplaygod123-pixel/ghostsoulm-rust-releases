@@ -1,0 +1,178 @@
+"""Timed sales. Interleave batches only at verified receipt boundaries."""
+from collections import deque
+import time
+from balance import read_gold
+from flow import Session, Halt
+import seller as s
+import buyer
+
+
+class TimedSession(Session):
+    def __init__(self,*args,gap,**kwargs):
+        super().__init__(*args,**kwargs)
+        if not 1<=gap<=300:
+            raise Halt('ระยะขายต้องอยู่ระหว่าง 1 ถึง 300 วินาที')
+        self.gap=gap
+        self.open_rows={}
+        self.queue=deque()
+        self.stock={}
+        self.next_sale=0
+        self.current=None
+
+    def ready_stock(self,n,im):
+        try:
+            return s.listings(im)==self.open_rows[n] and s.stock(im)==self.stock[n]>0
+        except ValueError:
+            return False
+
+    def registered(self,n,k,im):
+        # The newest item is at the top even when the previous item is
+        # still being bought. Never accept another type's confirmation.
+        return s.listings(im)==(k,)+self.open_rows[n]
+
+    def reconcile(self,paid=None):
+        """Only a single disappearance of the paid type can close a receipt."""
+        watched=[n for n,rows in self.open_rows.items() if rows]
+        if not watched:
+            if paid is not None: raise Halt('ไม่พบรายการขายที่ตรงกับยอดซื้อ')
+            return
+        deadline=time.monotonic()+17
+        refresh=time.monotonic()+1
+        attempts=0
+        candidate=None
+        while True:
+            rows=self.parallel(watched,lambda n:s.listings(self.shot(n)))
+            missing=[]
+            unknown=[]
+            for n,actual in rows.items():
+                expected=self.open_rows[n]
+                if actual is None:
+                    unknown.append(n)
+                elif actual!=expected:
+                    if paid in expected and actual==tuple(k for k in expected if k!=paid):
+                        missing.append(n)
+                    else:
+                        raise Halt(f'จอ {n} รายการขายเปลี่ยนโดยไม่ตรงกับยอดซื้อ • ตรวจตลาดก่อนทำต่อ')
+            if len(missing)>1:
+                raise Halt('มีรายการขายหายเกินหนึ่งกองต่อยอดซื้อ หยุดตรวจสอบ')
+            if not unknown and (paid is None or missing):
+                if paid is None: return
+                n=missing[0]
+                if candidate==n:
+                    self.open_rows[n]=rows[n]
+                    self.record('seller_check',kind=paid,cleared=[n],
+                                remaining=sum(paid in row for row in self.open_rows.values()))
+                    return
+                candidate=n
+            else:
+                candidate=None
+            now=time.monotonic()
+            if now>=deadline:
+                for n in unknown or watched:
+                    self.shot(n).save(self.log/f'unresolved-{n}.png')
+                raise Halt('รายการฝั่งขายไม่ตรงยอดจ่าย หยุดโดยไม่กดยืนยันใหม่')
+            if candidate is None and attempts<2 and now>=refresh:
+                def update(n):
+                    im=self.shot(n)
+                    if s.sell_tab(s.frame(im)) and s.listings(im)==self.open_rows[n]:
+                        self.tap(n,445,512,.35)
+                refresh_ids=[n for n in watched if paid in self.open_rows[n]]
+                if refresh_ids: self.parallel(refresh_ids,update)
+                attempts+=1
+                refresh=time.monotonic()+4
+            self.pause(.22)
+
+    def check_funds(self):
+        expected=self.start-len(self.receipts)*s.COST
+        self.wait(1,lambda im:s.buy_tab(im) and read_gold(im)==expected,
+                  'ยอดทองก่อนลงขายตรงกับยอดล่าสุด',5,2)
+
+    def offer_wave(self):
+        # With partially recovered stock, sell the extra stack first, so the
+        # screens with two remaining stacks join the next wave only.
+        count=max(self.stock.values())
+        screens=[n for n,c in self.stock.items() if c==count]
+        self.reconcile()
+        self.check_funds()
+        self.emit('รอไอคอนหีบชัดและตรวจป๊อปอัปขาย • จอ '+', '.join(map(str,screens)))
+        kinds=self.parallel(screens,self.prepare)
+        for k in sorted(set(kinds.values())):
+            group=[n for n in screens if kinds[n]==k]
+            if k not in s.NAMES or any((k,n) in self.sent for n in group):
+                raise Halt('ชนิดหีบไม่ถูกต้องหรือมีการยืนยันไปแล้ว')
+            self.record('preparing',kind=k,sellers=group)
+            if not self.confirmed:
+                self.search(k)
+            remaining=self.next_sale-time.monotonic()
+            if remaining>0:
+                self.emit(f'{s.NAMES[k]} • เตรียมครบ {len(group)} จอ • รอยืนยัน {remaining:.1f} วินาที')
+                self.pause(remaining)
+            self.check_funds()
+            # Validate every pending dialog again before the first irreversible tap.
+            for n in group:
+                if s.preview(self.shot(n))!=k:
+                    raise Halt(f'จอ {n} ป๊อปอัปขายเปลี่ยนก่อนยืนยัน')
+            started=time.monotonic()
+            self.parallel(group,lambda n:self.list_one(n,k))
+            self.next_sale=started+self.gap
+            for n in group:
+                self.stock[n]-=1
+                self.open_rows[n]=(k,)+self.open_rows[n]
+            confirmed=time.time()
+            self.queue.append([k,len(group),time.monotonic()+60])
+            self.record('waiting',kind=k,sellers=group,confirmed_at_epoch=confirmed,
+                        expected_visible_at_epoch=confirmed+60)
+            self.emit(f'{s.NAMES[k]} • ตรวจรายการลงขายครบ {len(group)} กอง • รอขึ้นตลาด 60 วินาที')
+        self.reconcile()
+
+    def receive(self):
+        k,left,ready=self.queue[0]
+        if self.current!=k:
+            self.search(k)
+            self.wait(1,lambda im:buyer.matches(im,'search',k) and s.search_enabled(im),
+                      'ปุ่มรายการขาย',10,2)
+            self.tap(1,872,166,.65)
+            self.current=k
+        self.reconcile()
+        self.record('buying',kind=k)
+        ordinal=1+sum(kind==k for kind,_ in self.receipts)
+        self.buy_one(k,ordinal)
+        self.reconcile(paid=k)
+        self.emit(f'{s.NAMES[k]} • ตรวจยอดและรายการขายแล้ว {ordinal} กอง • รวม {len(self.receipts)*s.SIZE} กล่อง')
+        if left==1:
+            self.queue.popleft()
+            self.current=None
+            if not any(k in row for row in self.open_rows.values()):
+                self.record('settled',kind=k)
+        else:
+            self.queue[0][1]-=1
+
+    def _run(self,approved):
+        if not self.live or self.sent or self.receipts or self.confirmed:
+            raise Halt('ต้องเปิดงานใหม่และยืนยันก่อนเริ่ม')
+        stock,self.start=self.scan()
+        if (stock,self.start)!=approved:
+            raise Halt('ยอดหรือจำนวนกองเปลี่ยน กรุณาตรวจใหม่')
+        self.stock=dict(stock)
+        self.budget=sum(stock.values())*s.COST
+        if not 0<self.budget<=self.start:
+            raise Halt('ไม่พบกองใหม่หรือมีทองไม่พอ')
+        self.open_rows={n:() for n in stock}
+        while any(self.stock.values()) or self.queue:
+            self.check()
+            now=time.monotonic()
+            # Allow time for 9 editors, without interrupting a final confirmation.
+            prepare_at=self.next_sale-12 if any(self.stock.values()) else float('inf')
+            buy_at=self.queue[0][2] if self.queue else float('inf')
+            if now>=prepare_at:
+                self.offer_wave()
+            elif now>=buy_at:
+                self.receive()
+            else:
+                self.pause(min(prepare_at,buy_at)-now)
+        if (len(self.receipts)*s.COST!=self.budget or len(self.receipts)!=len(self.confirmed)
+                or any(self.open_rows.values())):
+            raise Halt('จำนวนหีบ ยอดทอง หรือรายการค้างไม่ตรง')
+        self.record('done',count=len(self.receipts),spent=self.budget)
+        return len(self.receipts)
+

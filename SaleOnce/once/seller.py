@@ -1,4 +1,4 @@
-"""Image checks for one 5-box listing on the Thai 960x540 market."""
+"""Image checks for 5-box listings on the Thai 960x540 market."""
 from pathlib import Path
 from functools import lru_cache
 import numpy as np
@@ -46,7 +46,9 @@ def empty(image):
 def inventory(image):
     if not empty(image):
         raise ValueError('ต้องอยู่แท็บขายที่ว่าง 0/20 และเลือกหมวดกล่อง')
-    a = frame(image)
+    return _inventory_count(frame(image))
+
+def _inventory_count(a):
     n = 0
     for col in range(4):
         offset=81*col
@@ -62,6 +64,12 @@ def inventory(image):
             raise ValueError('มีหีบที่ไม่ใช่กองละ 5 ชิ้น')
         n += 1
     return n
+
+def stock(image):
+    """Count the same 5-box stacks with zero to three verified rows pending."""
+    if listings(image) is None:
+        raise ValueError('ยืนยันรายการขายทั้งหมดหรือหมวดกล่องไม่ได้')
+    return _inventory_count(frame(image))
 
 def editor(image):
     a = frame(image)
@@ -108,6 +116,56 @@ def listed(image,kind):
             and same(a,b,(286,164,350,191),.91)
             and same(a,b,(411,163,509,189),.9)
             and same(a,ref('listed2'),(134,500,184,527),.9))
+
+# Although the pitch is 77 pixels, digit antialiasing differs between rows.
+# timed2/3 store only the counter and the corresponding row's number fields
+# moved to first-row coordinates. The same chest and title templates apply.
+_ROW_PITCH = 77
+_COUNTERS = ('empty', 'listed2', 'timed2', 'timed3')
+
+def _number_matches(a, b, rect, peak, column):
+    src, dst = crop(a,rect), crop(b,rect)
+    diff = np.abs(src-dst).mean(2)
+    return (corr(src,dst) >= .98 and diff.max() <= peak
+            and diff.mean(0).max() <= column)
+
+def _row_kind(a, index):
+    row = a[index*_ROW_PITCH:]
+    digits = ref(_COUNTERS[index+1])
+    common = ref('listed2')
+    # Ignore the short-lived "listed" toast above the row. Verify the
+    # quantity twice (icon and label), the entire price and the cancel button.
+    if not (same(row,common,(27,154,74,196),.94,10)
+            and same(row,common,(411,163,509,189),.96,10)
+            and _number_matches(row,digits,(60,181,78,203),35,13)
+            and _number_matches(row,digits,(84,181,159,204),16,4)
+            and _number_matches(row,digits,(266,164,374,191),24,6)):
+        return None
+    kinds = [k for k in NAMES
+             if same(row,ref(f'listed{k}'),(84,152,225,175),.945,10)
+             and same(row,ref(f'listed{k}'),(157,152,225,175),.90,10)]
+    return kinds[0] if len(kinds) == 1 else None
+
+def listings(image):
+    """Top-to-bottom kinds, () for an empty seller tab or None if uncertain."""
+    if image.size == (960,540):
+        image = image.resize((1920,1080),Image.Resampling.BILINEAR)
+    a = frame(image)
+    if not sell_tab(a):
+        return None
+    # The fixed '/20' dominates a whole-counter comparison. Verify the
+    # changing digit separately and require a blank panel after the last row.
+    counts = [n for n,key in enumerate(_COUNTERS)
+              if same(a,ref(key),(135,503,178,525),.97,10)
+              and _number_matches(a,ref(key),(140,505,151,524),24,13)]
+    if len(counts) != 1:
+        return None
+    count = counts[0]
+    tail = (25,143+count*_ROW_PITCH,523,449)
+    if np.max(np.abs(crop(a,tail)-crop(ref('empty'),tail))) > 6:
+        return None
+    rows = tuple(_row_kind(a,i) for i in range(count))
+    return None if None in rows else rows
 
 def buy_tab(image):
     a=frame(image)

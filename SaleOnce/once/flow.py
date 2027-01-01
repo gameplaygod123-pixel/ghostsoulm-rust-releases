@@ -126,15 +126,22 @@ class Session:
         self.record('scan',stock=counts,balance=gold,budget=limit)
         return counts,gold
 
+    def ready_stock(self,n,im):
+        try:
+            return s.inventory(im)>0
+        except ValueError:
+            return False
+
     def prepare(self,n):
-        if s.inventory(self.shot(n))<1:
-            raise Halt(f'จอ {n} ไม่พบหีบที่ช่องแรก')
+        # The success toast covers the first icon for several frames. Never
+        # open and close the editor just to identify the next box.
+        self.wait(n,lambda im:self.ready_stock(n,im),'หีบช่องแรกและจำนวนที่ถูกต้อง',9,2)
         self.tap(n,587,135,.42)
         self.wait(n,s.editor,'หน้าใส่ราคา',8,2)
         for x,y in ((730,146),(712,468),(730,185),(804,408),(465,408),(655,468),(655,468),(655,468)):
             if not s.editor(self.shot(n)):
                 raise Halt(f'จอ {n} หน้าใส่ราคาเปลี่ยน')
-            self.tap(n,x,y,.16)
+            self.tap(n,x,y,.23)
         self.wait(n,s.editor,'แป้นตัวเลข')
         self.tap(n,804,468,.4)  # Only opens the review dialog.
         im=self.wait(n,lambda a:s.preview(a) is not None,'ตรวจชนิด จำนวน 5 ยอด 5,000 และราคาต่อชิ้น 1,000',10,2)
@@ -177,30 +184,45 @@ class Session:
         self.record('intent',key=key,screen=n)
         self.tap(n,545,450,.35)
 
+    def registered(self,n,k,im):
+        return s.listed(im,k)
+
     def list_one(self,n,k):
         self.once(n,(k,n),lambda im:s.preview(im)==k)
         # A slow post-confirm frame is not evidence that a tap failed.
-        im=self.wait(n,lambda a:s.listed(a,k),'รายการหลังลงขาย',30,2)
+        im=self.wait(n,lambda a:self.registered(n,k,a),'รายการหลังลงขาย (จะไม่กดยืนยันซ้ำ)',30,2)
         im.save(self.log/f'listed-{k}-{n}.png')
         with self.lock:
             self.confirmed.add((k,n))
         self.record('listed',screen=n,kind=k)
 
     def wait_offer(self,k,balance):
-        deadline=time.monotonic()+35
-        refresh=time.monotonic()+1.8
+        deadline=time.monotonic()+14
+        refresh=time.monotonic()+2
+        attempts=stable=0
+        reason='image'
         while time.monotonic()<deadline:
             im=self.shot(1)
             amount=read_gold(im)
             if amount is not None and amount!=balance:
                 raise Halt('ยอดทองเปลี่ยนระหว่างเลือกรายการ ห้ามซื้อเพิ่ม')
-            if amount==balance and buyer.matches(im,'listing',k):
-                return
-            if time.monotonic()>=refresh and s.listing_open(im):
+            reason=buyer.mismatch(im,'listing',k) if amount==balance else 'balance'
+            if not reason:
+                stable+=1
+                if stable>=2:
+                    return
+                self.pause(.14)
+                continue
+            stable=0
+            if attempts<2 and time.monotonic()>=refresh and s.listing_open(im):
+                attempts+=1
+                self.record('refresh',kind=k,field=reason,attempt=attempts)
+                self.emit(f'จอ 1 ตรวจ {reason} ไม่ผ่าน • รีเฟรช {attempts}/2')
                 self.tap(1,870,512,.7)
-                refresh=time.monotonic()+3
+                refresh=time.monotonic()+3.5
             self.pause(.25)
-        raise Halt('ไม่พบแถวแรกที่ชนิด จำนวน และราคาตรงกัน หยุดก่อนซื้อ')
+        im.save(self.log/f'offer-{k}-{time.time_ns()}.png')
+        raise Halt(f'จอ 1 แถวแรกตรวจไม่ผ่าน ({reason}) • รีเฟรช {attempts} ครั้ง หยุดก่อนซื้อ')
 
     def settle(self,k,ordinal,before):
         deadline=time.monotonic()+25
@@ -211,7 +233,7 @@ class Session:
         while time.monotonic()<deadline:
             im=self.shot(1)
             now=time.monotonic()
-            if s.reward(im) and dismiss<3 and now>=again:
+            if s.reward(im) and dismiss<4 and now>=again:
                 self.tap(1,500,166,.5)
                 dismiss+=1
                 again=time.monotonic()+1.6
@@ -230,6 +252,7 @@ class Session:
                 im.save(self.log/f'paid-{k}-{ordinal}.png')
                 return
             self.pause(.27)
+        im.save(self.log/f'unsettled-{k}-{ordinal}.png')
         raise Halt('ยังตรวจยอดหลังซื้อไม่ได้ หยุดโดยไม่กดยืนยันซ้ำ')
 
     def buy_one(self,k,ordinal):

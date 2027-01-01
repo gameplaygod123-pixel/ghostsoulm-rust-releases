@@ -31,10 +31,10 @@ def build(test=False):
     replace(0x4bb06,bytes.fromhex('4d85e4742631d24d89e0e85ba258004885c00f84be0e00004989c54889c14c89f24d89e0e8b96c6900eb0641bd010000004c89a42400010000'),picker[:57])
     replace(0x4bbf6,bytes.fromhex('4885ff7412e8384269004889c131d24d89f0e8f341690041bc0800000041b808000000'),picker[0xf0:])
     old='ขายเต็มจำนวน'.encode()
-    for rva in [0x6ee344,0x6f0619,0x6f1f9a]:
-        replace(rva,old,'ขายรอบเดียว'.encode().ljust(len(old)))
+    for rva,label in [(0x6ee344,'ขายรอบเดียว'),(0x6f0619,'ลงขาย'),(0x6f1f9a,'กองละ 5 ชิ้น')]:
+        replace(rva,old,label.encode().ljust(len(old)))
     old='รองรับ 960×540 และ 1920×1080  •  เปิดแท็บซื้อที่จอแรก และแท็บขายที่จอที่เหลือ'.encode()
-    new='รอบเดียว 960×540 • จอ 1 ซื้อ จอ 2–10 ขาย • กองละ 5 กล่อง'.encode()
+    new='960×540 • จอ 1 ซื้อ จอ 2–10 ขาย • กองละ 5 กล่อง'.encode()
     replace(0x6f0693,old,new.ljust(len(old)))
     for rva in (0x6ed907,0x6eef23,0x6ef552,0x6f1329,0x6f400b):
         replace(rva,b'v0.2.5',VERSION.encode())

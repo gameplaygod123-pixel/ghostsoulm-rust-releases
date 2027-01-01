@@ -4,9 +4,11 @@ import argparse, contextlib, os, signal, sys, json, re, threading, time, msvcrt,
 from devices import discover
 from seller import NAMES, SIZE, COST
 from flow import Session, Halt
+from timed import TimedSession
 
 class Progress:
-    def __init__(self,home,gap,stock):
+    def __init__(self,home,gap,stock,scheduled=False):
+        self.mode='fast_three_type' if scheduled else 'full'
         self.folder=Path(home)/'scratch/gem_box_flow'
         self.folder.mkdir(parents=True,exist_ok=True)
         self.path=self.folder/'trade_state.json'
@@ -23,7 +25,7 @@ class Progress:
         self.write()
     def write(self):
         row=self.rows[self.active]
-        data=dict(row,status=self.status,flow_mode='full',market_delay_seconds=60,
+        data=dict(row,status=self.status,flow_mode=self.mode,market_delay_seconds=60,
                   fast_sell_gap_seconds=self.gap,fast_schedule=list(self.rows.values()))
         tmp=self.path.with_suffix(f'.{os.getpid()}.tmp')
         tmp.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -60,6 +62,7 @@ class Progress:
                     scheduled_confirm_at_epoch=event['confirmed_at_epoch'],
                     expected_visible_at_epoch=event['expected_visible_at_epoch'])
             elif tag=='buying':
+                self.active=kind
                 row['status']=self.status='buying'
             elif tag=='paid':
                 row['purchased_listing_count']=event['ordinal']
@@ -80,6 +83,7 @@ def parse(home,args):
     p=argparse.ArgumentParser(allow_abbrev=False)
     p.add_argument('--worker',choices=['trade'],required=True)
     p.add_argument('--gap',type=int,required=True)
+    p.add_argument('--scheduled',action='store_true')
     p.add_argument('--serial',action='append',required=True)
     p.add_argument('--stop-file',type=Path,required=True)
     a=p.parse_args(args)
@@ -94,7 +98,7 @@ def validate(devices,serials):
         raise Halt('ต้องเปิด ghost m-1 ถึง ghost m-10 ครบ')
     expected=[f'index:{devices[n].index}' for n in range(1,11)]
     if serials!=expected or len(set(serials))!=10:
-        raise Halt('โหมดรอบเดียวต้องเลือกครบ 10 จอ เรียง ghost m-1 ถึง ghost m-10 เท่านั้น')
+        raise Halt('โปรดเลือกครบ 10 จอ เรียง ghost m-1 ถึง ghost m-10 เท่านั้น')
 
 @contextlib.contextmanager
 def exclusive(home):
@@ -131,7 +135,12 @@ def run(home,args,*,dry=False):
         try:
             devices=discover()
             validate(devices,opts.serial)
-            session=Session(devices,emit,live=not dry,stop=stop,folder=home/'scratch/sale_history')
+            options=dict(live=not dry,stop=stop,folder=home/'scratch/sale_history')
+            if opts.scheduled:
+                session=TimedSession(devices,emit,gap=opts.gap,**options)
+                emit(f'ขายตามเวลา • เว้น {opts.gap} วินาที • ตรวจยอดทองและรายการขายทุกกอง')
+            else:
+                session=Session(devices,emit,**options)
             plan=session.scan()
             total=sum(plan[0].values())
             emit(f'จอ 1 ซื้อคืน • จอ 2–10 ขาย • {total} กอง • {total*SIZE} กล่อง • วงเงิน {total*COST:,} ทอง')
@@ -139,7 +148,7 @@ def run(home,args,*,dry=False):
                 emit('ตรวจจออย่างเดียว • ไม่ส่งคำสั่งสัมผัสหรือซื้อขาย')
                 return
             if total==0: raise Halt('ไม่พบกองหีบชนิดที่รองรับ')
-            progress=Progress(home,opts.gap,plan[0])
+            progress=Progress(home,opts.gap,plan[0],opts.scheduled)
             count=session.run(plan,on_event=progress)
             emit(f'เสร็จครบ {count} กอง รวม {count*SIZE} กล่อง • ตรวจรายการขายแล้ว')
         except Exception as e:
