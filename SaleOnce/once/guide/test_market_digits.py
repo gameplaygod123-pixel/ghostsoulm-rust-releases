@@ -91,7 +91,7 @@ def simulate(image,stage,qty,row=0):
 
 
 def _images():
-    for stage in ("purchase","confirm","listing"):
+    for stage in ("purchase","confirm"):
         yield stage,buyer_image(stage,2),0
     yield "preview",seller_image("sell2"),0
     p = panel((4,3,2))
@@ -118,11 +118,9 @@ class MarketDigitsTests(unittest.TestCase):
                         self.assertFalse(md.matches(im,stage,5,row))
                         self.assertFalse(md.matches(im,stage,qty%9+1,row))
 
-    def test_mismatched_quantity_cannot_override_price(self):
-        # Make a 4 next to a total of 5,000. Neither 4 nor 5 is valid.
+    def test_only_sellers_require_total_to_match_count(self):
+        # Make a 4 next to a total of 5,000. Buyer still reads exactly four.
         for stage,image,row in _images():
-            if stage=="listing":
-                continue
             with self.subTest(stage=stage,row=row):
                 p=image.resize((960,540),Image.Resampling.BOX)
                 four=simulate(p,stage,4,row)
@@ -130,21 +128,21 @@ class MarketDigitsTests(unittest.TestCase):
                 rect={"purchase":(725,142,767,161),"preview":(577,190,619,209),
                       "confirm":(577,190,619,209),"listed":(128,182+y,159,204+y)}[stage]
                 p.paste(four.crop(rect),rect)
-                for qty in (4,5):
-                    self.assertFalse(md.matches(p,stage,qty,row))
+                self.assertEqual(md.matches(p,stage,4,row),stage in ("purchase","confirm"))
+                self.assertFalse(md.matches(p,stage,5,row))
 
-    def test_suffix_cannot_change_or_disappear(self):
+    def test_only_sellers_require_total_suffix(self):
         for stage,image,row in _images():
             p=image.resize((960,540),Image.Resampling.BOX)
             y=77*row
-            x,t={"purchase":(756,171),"listing":(539,161),
+            x,t={"purchase":(756,171),
                  "preview":(609,219),"confirm":(609,219),"listed":(332,170+y)}[stage]
             for qty in (4,12,100):
                 with self.subTest(stage=stage,row=row,qty=qty):
                     im=simulate(p,stage,qty,row)
                     self.assertTrue(md.matches(im,stage,qty,row))
                     im.paste((231,231,231),(x,t,x+8,t+13))
-                    self.assertFalse(md.matches(im,stage,qty,row))
+                    self.assertEqual(md.matches(im,stage,qty,row),stage in ("purchase","confirm"))
 
     def test_invalid_input_and_row(self):
         p=panel((2,))

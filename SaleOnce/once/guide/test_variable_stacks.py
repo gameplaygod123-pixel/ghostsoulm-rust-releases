@@ -142,12 +142,36 @@ class MixedStackTests(unittest.TestCase):
         b.receipts={(2,1):6,(2,2):4}
         b.check_cleared(2,[9,10])
 
-    def test_first_row_must_stabilize_on_the_same_quantity(self):
+    def test_only_details_must_stabilize_on_the_same_quantity(self):
         b = self.bot
-        seq = [offer('listing',2,q) for q in (4,5,4,4)]
-        with patch.object(b,'shot',side_effect=seq) as shot:
-            self.assertEqual(b.wait_offer(2,(4,5)),4)
+        rows = [offer('listing',2,q) for q in (4,5)]
+        with patch.object(b,'shot',side_effect=rows) as shot:
+            self.assertIsNone(b.wait_offer(2,(4,5)))
+            self.assertEqual(shot.call_count,2)
+        details = [offer('purchase',2,q) for q in (4,5,4,4)]
+        with patch.object(b,'shot',side_effect=details) as shot:
+            self.assertEqual(b.wait_details(2,(4,5)),4)
             self.assertEqual(shot.call_count,4)
+        self.assertFalse(b.taps)
+
+    def test_four_item_purchase_uses_dialog_count_despite_five_item_listing(self):
+        b = self.bot
+        b.lots = {(2,9):4}
+        b.confirmed = set(b.lots)
+        b.budget = 4*seller.PRICE
+        row = offer('listing',2,5)
+        details = offer('purchase',2,4).copy()
+        confirm = offer('confirm',2,4).copy()
+        details.paste('red',(710,169,762,183))
+        # The white dialog panel looks like loading to the list detector.
+        details.paste('white',(465,233,538,302))
+        self.assertTrue(seller.loading(details))
+        confirm.paste('red',(553,217,615,233))
+        frames = [row,row,details,details,confirm,confirm,confirm]
+        with patch.object(b,'shot',side_effect=frames),patch.object(b,'settle') as settle:
+            b.buy_one(2,1)
+        self.assertEqual(b.taps,[(1,500,166),(1,697,465),(1,545,450)])
+        settle.assert_called_once_with(2,1,4)
 
     def test_changed_confirmation_or_exhausted_size_blocks_purchase(self):
         b = self.bot
@@ -160,20 +184,30 @@ class MixedStackTests(unittest.TestCase):
             b.buy_one(2,1)
         self.assertFalse(b.sent)
         b.receipts[2,1] = 4
-        b.frame = listing
-        with patch('seller.listing_open',return_value=True),self.assertRaises(Halt):
+        b.taps.clear()
+        b.shot = lambda n: details if b.taps else listing
+        with self.assertRaises(Halt):
             b.buy_one(2,2)
-        self.assertNotIn((1,545,450),b.taps)
+        self.assertEqual(b.taps,[(1,500,166)])
+        self.assertFalse(b.sent)
         self.assertEqual(b.received_items,4)
 
-    def test_unit_unchanged_and_amount_matches_at_every_stage(self):
+    def test_only_dialogs_require_quantity_and_all_stages_require_unit(self):
+        totals={'listing':(478,155,563,181),'purchase':(710,169,762,183),
+                'confirm':(553,217,615,233)}
         for qty in (1,2,3,4,6,10,50,100):
             for stage in ('listing','purchase','confirm'):
                 with self.subTest(stage=stage,qty=qty):
                     im=offer(stage,3,qty)
                     self.assertTrue(buyer.matches(im,stage,3,qty))
                     self.assertFalse(buyer.matches(im,stage,4,qty))
-                    self.assertFalse(buyer.matches(im,stage,3,5))
+                    self.assertEqual(buyer.matches(im,stage,3,5),stage=='listing')
+                    changed=im.copy()
+                    changed.paste('red',totals[stage])
+                    if stage=='listing':
+                        changed.paste('red',(212,178,223,190))
+                        self.assertTrue(buyer.matches(changed,stage,3))
+                    self.assertTrue(buyer.matches(changed,stage,3,qty))
                     wrong=im.copy()
                     wrong.paste('black',buyer._BOXES[stage]['unit'])
                     self.assertFalse(buyer.matches(wrong,stage,3,qty))

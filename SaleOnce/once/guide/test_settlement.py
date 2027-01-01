@@ -69,9 +69,9 @@ class SettlementTests(unittest.TestCase):
                                   im.info["observation"] in (ROW, LOADING, EMPTY, AMBIGUOUS)))
         stack.enter_context(patch("seller.loading", side_effect=lambda im:
                                   im.info["observation"] == LOADING))
-        stack.enter_context(patch("buyer.matches", side_effect=lambda im, stage, kind, qty:
+        stack.enter_context(patch("buyer.matches", side_effect=lambda im, stage, kind:
                                   im.info["observation"] in (ROW, LOADING) and
-                                  stage == "listing" and kind == 2 and qty == 5))
+                                  stage == "listing" and kind == 2))
 
     def replay(self, *observations):
         self.bot.frames = list(observations)
@@ -91,7 +91,7 @@ class SettlementTests(unittest.TestCase):
         self.assertNotIn("after", paid[0])
         self.assertEqual(b.taps, [DISMISS])
         if next_row:
-            self.assertEqual(b._paid_row, (2, b.elapsed, 5))
+            self.assertEqual(b._paid_row, (2, b.elapsed))
         else:
             self.assertIsNone(b._paid_row)
 

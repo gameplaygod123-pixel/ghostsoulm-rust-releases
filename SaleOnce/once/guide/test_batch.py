@@ -118,11 +118,24 @@ class BatchTests(unittest.TestCase):
         b.confirmed=set(b.lots)
         b.receipts[2,1]=3
         b.budget=9*seller.PRICE
-        with patch.object(b,'wait_offer',return_value=7) as offer,self.assertRaises(Halt):
+        with patch.object(b,'wait_details') as details,self.assertRaises(Halt):
             b.buy_one(2,2)
-        offer.assert_called_once_with(2,(7,))
+        details.assert_not_called()
         self.assertFalse(b.taps)
         self.assertFalse(b.sent)
+
+    def test_actual_quantity_rechecks_budget_before_advancing_to_confirm(self):
+        b=self.b
+        b.lots={(2,2):3,(2,3):5}
+        b.confirmed=set(b.lots)
+        b.budget=4*seller.PRICE
+        row=listing()
+        details=buyer_image('purchase',2)
+        with patch.object(b,'shot',side_effect=[row,row,details,details]),self.assertRaises(Halt):
+            b.buy_one(2,1)
+        self.assertEqual(b.taps,[(1,500,166)])
+        self.assertFalse(b.sent)
+        self.assertFalse(b.receipts)
 
     def test_next_price_changed_after_previous_reward(self):
         b=self.b

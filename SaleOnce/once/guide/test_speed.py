@@ -73,14 +73,14 @@ class FastChecks(unittest.TestCase):
         self.assertEqual(shot.call_count,2)
         self.assertFalse(b.taps)
 
-    def test_changed_price_in_final_recheck_prevents_payment(self):
+    def test_changed_quantity_or_unit_in_final_recheck_prevents_payment(self):
         b=self.b
-        for top in (212,238):
-            with self.subTest(field=top):
+        for field,rect in (('qty',(1214,388,1232,410)), ('unit',(1160,484,1220,508))):
+            with self.subTest(field=field):
                 b.taps.clear()
                 frames=[buyer_image(stage,2) for stage in
                         ('listing','listing','purchase','purchase','confirm','confirm','confirm')]
-                frames[-1].paste('red',(1160,2*top+8,1220,2*top+32))
+                frames[-1].paste('red',rect)
                 with patch.object(b,'shot',side_effect=frames),self.assertRaises(Halt):
                     b.buy_one(2,1)
                 self.assertFalse(b.sent)
@@ -90,30 +90,46 @@ class FastChecks(unittest.TestCase):
         b=self.b
         row=buyer_image('listing',2)
         wrong=row.copy()
-        wrong.paste('red',(1010,312,1100,358))
-        b._paid_row=(2,b.elapsed,5)
+        wrong.paste('red',(1370,312,1430,358))
+        b._paid_row=(2,b.elapsed)
         with patch.object(b,'shot',side_effect=[wrong,row,row]) as shot:
             b.wait_offer(2,(5,))
         self.assertEqual(shot.call_count,3)
         self.assertFalse(b.taps)
 
-    def test_new_size_requires_two_fresh_matching_frames(self):
+    def test_ignored_badge_and_totals_allow_a_normal_five_stack_purchase(self):
         b=self.b
-        b._paid_row=(2,b.elapsed,5)
+        row=buyer_image('listing',2)
+        details=buyer_image('purchase',2)
+        confirm=buyer_image('confirm',2)
+        row.paste('black',(422,348,446,380))
+        row.paste('red',(930,310,1130,365))
+        details.paste('red',(1390,340,1526,370))
+        confirm.paste('red',(1120,435,1220,464))
+        frames=[row,row,details,details,confirm,confirm,confirm]
+        with patch.object(b,'shot',side_effect=frames),patch.object(b,'settle') as settle:
+            b.buy_one(2,1)
+        self.assertEqual(b.taps,[(1,500,166),(1,697,465),(1,545,450)])
+        settle.assert_called_once_with(2,1,5)
+
+    def test_new_size_requires_two_fresh_matching_details_frames(self):
+        b=self.b
+        frames=[buyer_image('purchase',2) for _ in range(4)]
+        for frame,size in zip(frames,(3,5,3,3)):
+            frame.info['size']=size
         def mismatch(frame,stage,kind,qty):
-            self.assertEqual((stage,kind),('listing',2))
-            return '' if frame==qty else 'total/qty'
-        with patch.object(b,'shot',side_effect=[3,5,3,3]) as shot, \
-             patch('seller.loading',return_value=False),patch('buyer.mismatch',side_effect=mismatch):
-            self.assertEqual(b.wait_offer(2,(3,5)),3)
+            self.assertEqual((stage,kind),('purchase',2))
+            return '' if frame.info['size']==qty else 'qty'
+        with patch.object(b,'shot',side_effect=frames) as shot,patch('buyer.mismatch',side_effect=mismatch):
+            self.assertEqual(b.wait_details(2,(3,5)),3)
         self.assertEqual(shot.call_count,4)
         self.assertFalse(b.taps)
 
-    def test_ambiguous_quantity_never_opens_a_row(self):
+    def test_ambiguous_quantity_never_advances_to_confirmation(self):
         b=self.b
-        b.frame=buyer_image('listing',2)
+        b.frame=buyer_image('purchase',2)
         with patch('buyer.mismatch',return_value=''),self.assertRaises(Halt):
-            b.wait_offer(2,(3,5))
+            b.wait_details(2,(3,5))
         self.assertFalse(b.taps)
 
     def test_visible_market_row_is_not_a_late_reward(self):

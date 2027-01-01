@@ -294,13 +294,13 @@ class Session:
         refresh=time.monotonic()+2
         fast_until=refresh
         attempts=0
-        candidate=None
+        seen=False
         # Reuse the first view of the next row only after the reward closed.
         previous,self._paid_row=self._paid_row,None
-        if previous is not None and previous[0]==k and previous[2] in sizes:
+        if previous is not None and previous[0]==k:
             age=time.monotonic()-previous[1]
             if 0<=age<.25:
-                candidate=previous[2]
+                seen=True
                 self.pause(max(0,BUY_STABLE-age))
         late_dismissed=False
         reason='image'
@@ -308,18 +308,13 @@ class Session:
             im=self.shot(1)
             reason='loading'
             if not s.loading(im):
-                matches=[]
-                for qty in sizes:
-                    reason=buyer.mismatch(im,'listing',k,qty)
-                    if not reason: matches.append(qty)
-                if len(matches)>1:
-                    raise Halt('แถวซื้ออ่านได้หลายจำนวน หยุดก่อนเปิดกอง')
-                if matches:
-                    if candidate==matches[0]: return candidate
-                    candidate=matches[0]
+                reason=buyer.mismatch(im,'listing',k)
+                if not reason:
+                    if seen: return
+                    seen=True
                     self.pause(BUY_STABLE)
                     continue
-            candidate=None
+            seen=False
             if reason=='loading':
                 self.pause(BUY_POLL)
                 continue
@@ -338,6 +333,36 @@ class Session:
             self.pause(BUY_POLL if time.monotonic()<fast_until else .18)
         im.save(self.log/f'offer-{k}-{time.time_ns()}.png')
         raise Halt(f'จอ 1 แถวแรกตรวจไม่ผ่าน ({reason}) • รีเฟรช {attempts} ครั้ง หยุดก่อนซื้อ')
+
+    def wait_details(self,k,sizes):
+        # Offers can reorder between list and tap. The dialog gives the
+        # actual stack size, independent of the thumbnail and total price.
+        deadline=time.monotonic()+9
+        previous=None
+        while True:
+            im=self.shot(1)
+            candidate=None
+            # The white dialog panel itself triggers the list's loading
+            # detector. Verify this screen by its own fields and button.
+            reason='qty'
+            for qty in sizes:
+                reason=buyer.mismatch(im,'purchase',k,qty)
+                if not reason:
+                    if candidate is not None:
+                        raise Halt('จอ 1 อ่านจำนวนในหน้าซื้อได้หลายค่า หยุดก่อนซื้อ')
+                    candidate=qty
+                elif reason!='qty':
+                    break
+            if candidate is not None and previous==candidate:
+                return candidate
+            if time.monotonic()>=deadline:
+                im.save(self.log/f'check-1-{time.time_ns()}.png')
+                if candidate is not None: reason='unstable'
+                expected='/'.join(map(str,sizes))
+                raise Halt(f'จอ 1 ตรวจรายละเอียดซื้อไม่ผ่าน ({reason}) • รอ {expected} ชิ้น '
+                           f'ราคาต่อชิ้น {s.PRICE:,} ทอง เกิน 9 วินาที')
+            previous=candidate
+            self.pause(BUY_STABLE if candidate is not None else BUY_POLL)
 
     def settle(self,k,ordinal,qty):
         # Identical offers can remain visible during NOW LOADING. Only the
@@ -378,8 +403,8 @@ class Session:
             if good>=2:
                 self.check()
                 self.receipts[key]=qty
-                if buyer.matches(im,'listing',k,qty):
-                    self._paid_row=(k,now,qty)
+                if buyer.matches(im,'listing',k):
+                    self._paid_row=(k,now)
                 self.record('paid',kind=k,ordinal=ordinal,proof='item_received',
                             quantity=qty,price=s.PRICE*qty,elapsed=round(now-started,3),
                             reward_taps=dismiss,next_row=self._paid_row is not None)
@@ -400,13 +425,15 @@ class Session:
             raise Halt('จำนวนซื้อเกินรายการที่ลงขายจริง')
         if ('buy',k,ordinal) in self.sent:
             raise Halt('ส่งยืนยันกองนี้แล้ว ห้ามซื้อซ้ำ')
-        qty=self.wait_offer(k,self.outstanding(k))
+        sizes=self.outstanding(k)
+        if not sizes or (self.received_items+min(sizes))*s.PRICE>self.budget:
+            raise Halt('ไม่มีกองที่อยู่ในแผนซื้อ')
+        self.wait_offer(k,sizes)
+        self.record('offer_open',kind=k,ordinal=ordinal,unit_price=s.PRICE)
+        self.tap(1,500,166,BUY_POLL)
+        qty=self.wait_details(k,sizes)
         if (self.received_items+qty)*s.PRICE>self.budget:
             raise Halt('มูลค่าซื้อเกินแผนที่ตรวจไว้')
-        self.record('offer_open',kind=k,ordinal=ordinal,quantity=qty,price=qty*s.PRICE)
-        self.tap(1,500,166,BUY_POLL)
-        self.wait(1,lambda im:buyer.matches(im,'purchase',k,qty),
-                  f'รายละเอียดซื้อ {qty} ชิ้น {qty*s.PRICE:,} ทอง ',9,2)
         self.tap(1,697,465,BUY_POLL)
         self.wait(1,lambda im:buyer.matches(im,'confirm',k,qty),'ป๊อปอัปซื้อ',9,2)
         self.once(1,('buy',k,ordinal),lambda im:buyer.matches(im,'confirm',k,qty))

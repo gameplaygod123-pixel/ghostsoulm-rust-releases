@@ -26,16 +26,35 @@ class TimedBuyerChecks(unittest.TestCase):
                             self.assertEqual(reason, "" if expected == actual else "name")
                             self.assertEqual(buyer.matches(image, stage, expected), reason == "")
 
-    def test_numeric_fields_must_match_independently(self):
+    def test_unit_price_and_dialog_count_must_match_independently(self):
+        counts = {"purchase": (675,137,770,161), "confirm": (538,187,618,212)}
         for stage in ("listing", "purchase", "confirm"):
-            for field in ("qty", "total", "unit"):
-                x, y, right, bottom = buyer._BOXES[stage][field]
+            fields = {"unit": buyer._BOXES[stage]["unit"]}
+            if stage in counts:
+                fields["qty"] = counts[stage]
+            for field, (x, y, right, bottom) in fields.items():
                 full = buyer_image(stage, 2)
                 full.paste((0, 0, 0), (2*x+2, 2*y+2, 2*right-2, 2*bottom-2))
                 for image in sizes(full):
                     with self.subTest(stage=stage, field=field, size=image.size):
                         self.assertEqual(buyer.mismatch(image, stage, 2), field)
                         self.assertFalse(buyer.matches(image, stage, 2))
+
+    def test_buy_ignores_total_and_badges_even_at_crop_edges(self):
+        totals = {"listing": (437,149,590,188), "purchase": (674,163,770,190),
+                  "confirm": (538,212,618,238)}
+        badges = {"listing": (210,175,225,191), "purchase": (258,161,272,179)}
+        for stage, total in totals.items():
+            for original in sizes(buyer_image(stage, 2)):
+                image = original.copy()
+                scale = image.width // 960
+                with self.subTest(stage=stage, size=image.size):
+                    image.paste("black", tuple(scale*x for x in total))
+                    if stage in badges:
+                        image.paste("red", tuple(scale*x for x in badges[stage]))
+                    self.assertTrue(buyer.matches(image, stage, 2))
+                    image.paste("black", tuple(scale*x for x in buyer._BOXES[stage]["unit"]))
+                    self.assertFalse(buyer.matches(image, stage, 2))
 
     def test_price_cannot_be_taken_from_a_different_row(self):
         full = buyer_image("listing", 2)

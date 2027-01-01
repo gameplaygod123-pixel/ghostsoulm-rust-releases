@@ -65,7 +65,7 @@ class TimedControlTests(unittest.TestCase):
     def test_exact_image_never_refreshes(self):
         b=self.bot
         b.frame=buyer_image('listing',2)
-        self.assertEqual(b.wait_offer(2,(5,)),5)
+        self.assertIsNone(b.wait_offer(2,(5,)))
         self.assertFalse(b.taps)
 
     def test_search_rechecks_the_result_not_the_text_field(self):

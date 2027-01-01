@@ -11,7 +11,7 @@ from seller import REFERENCE_QTY
 _DATA = Path(__file__).resolve().with_name("buyer-data")
 # Coordinates on the native MuMu surface. Only the first result is eligible.
 # Search does not require existing stock. The caller checks its action button.
-# The listing price columns include both the gold symbol and the entire amount.
+# The only price field used by the buyer is the per-item price.
 _BOXES = {
     "search": {
         "tab": (56, 60, 146, 92),
@@ -21,19 +21,14 @@ _BOXES = {
     },
     "listing": {
         "sort": (434, 94, 590, 128),
-        # The quantity sits inside the icon. Report the specific field first.
-        "qty": (210, 173, 225, 191),
         "icon": (175, 141, 226, 193),
         "name": (227, 143, 427, 192),
-        "total": (437, 149, 590, 188),
         "unit": (604, 149, 754, 188),
     },
     "purchase": {
         "head": (494, 102, 766, 128),
         "icon": (201, 110, 275, 183),
         "name": (278, 104, 478, 185),
-        "qty": (675, 137, 770, 161),
-        "total": (674, 163, 770, 190),
         "unit": (674, 190, 770, 219),
         "btn": (639, 447, 757, 484),
     },
@@ -41,8 +36,6 @@ _BOXES = {
         "head": (345, 62, 614, 90),
         "icon": (352, 108, 414, 170),
         "name": (420, 104, 613, 171),
-        "qty": (538, 187, 618, 212),
-        "total": (538, 212, 618, 238),
         "unit": (538, 238, 618, 265),
         "question": (396, 307, 560, 341),
         "btn": (488, 433, 604, 467),
@@ -94,7 +87,6 @@ def mismatch(image: Image.Image, stage: str, kind: int, qty=REFERENCE_QTY) -> st
         return "stage"
     if type(qty) is not int or qty<1:
         return "qty"
-    variable=stage!="search" and qty!=REFERENCE_QTY
     native = image.size == _NATIVE
     # A native capture or a downsampled archival capture must use a single
     # consistent reconstruction for all fields of the same screenshot.
@@ -102,17 +94,19 @@ def mismatch(image: Image.Image, stage: str, kind: int, qty=REFERENCE_QTY) -> st
     direct = True
     try:
         for field, (x, y, right, bottom) in _BOXES[stage].items():
-            # The first row shows the count on the icon. Its two prices
-            # determine quantity. Both following dialogs also show it as text.
-            if variable and field in ("qty","total"):
-                continue
             full, reduced = _samples(stage, field, kind if field == "name" else 0)
-            if variable and field=="icon":
-                # Ignore only the lower strip where the game's count is drawn.
-                strip=18
+            if field=="icon" and stage in ("listing","purchase"):
+                # A 4 extends above the 5 used in the reference image.
+                # Read quantity from the text on the two dialogs instead.
+                strip=24 if stage=="purchase" else 20
                 bottom-=strip
                 full=full[:-2*strip]
                 reduced=tuple(t[:-strip] for t in reduced)
+            if field=="unit" and stage in ("purchase","confirm"):
+                # Keep the resize filter clear of the adjacent total field.
+                y+=2
+                full=full[4:]
+                reduced=tuple(t[2:] for t in reduced)
             if not native:
                 region = image.crop((2*x, 2*y, 2*right, 2*bottom)).convert("RGB")
                 if not _same(np.asarray(region, dtype=np.int16), full):
@@ -128,8 +122,8 @@ def mismatch(image: Image.Image, stage: str, kind: int, qty=REFERENCE_QTY) -> st
                 modes = {m for m in modes if _same(sample, reduced[m])}
             if not direct and not modes:
                 return field
-        if variable and not market_digits.matches(image,stage,qty):
-            return "total/qty"
+        if stage in ("purchase","confirm") and not market_digits.matches(image,stage,qty):
+            return "qty"
     except (OSError, ValueError):
         return field
     return ""

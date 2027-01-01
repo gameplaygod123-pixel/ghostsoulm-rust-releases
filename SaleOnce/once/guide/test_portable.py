@@ -80,9 +80,9 @@ class PortableChecks(unittest.TestCase):
     def test_buyer_rejects_missing_evidence(self):
         for stage, spots in (
             ("search", [(343, 169)]),
-            ("listing", [(576, 110), (218, 182), (541, 168), (709, 168)]),
-            ("purchase", [(760, 151), (759, 177), (759, 203), (697, 465)]),
-            ("confirm", [(613, 199), (613, 225), (613, 251), (545, 450)]),
+            ("listing", [(576, 110), (195, 154), (709, 168)]),
+            ("purchase", [(760, 151), (759, 203), (697, 465)]),
+            ("confirm", [(613, 199), (613, 251), (545, 450)]),
         ):
             for x, y in spots:
                 with self.subTest(stage=stage, spot=(x, y)):
