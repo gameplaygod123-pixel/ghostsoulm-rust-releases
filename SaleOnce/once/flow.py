@@ -165,10 +165,27 @@ class Session:
         self.tap(1,675,75,.55)
         self.check()
         self.d[1].text(s.NAMES[k])
-        self.pause(.52)
-        self.wait(1,s.buy_tab,'ช่องค้นหา')
-        self.tap(1,867,75,.75)
-        return self.wait(1,lambda im:buyer.matches(im,'search',k),'ผลค้นหา '+s.NAMES[k],12,2)
+        self.pause(.72)
+        # A recently submitted query can leave the old result table visible.
+        # Only re-submit the search, never tap a row until its name matches.
+        for attempt in range(3):
+            self.wait(1,s.buy_tab,'ช่องค้นหา',5,2)
+            self.tap(1,867,75,.75)
+            deadline=time.monotonic()+4.5
+            stable=0
+            while True:
+                im=self.shot(1)
+                stable=stable+1 if buyer.matches(im,'search',k) else 0
+                if stable>=2:
+                    return im
+                if time.monotonic()>=deadline:
+                    break
+                self.pause(.23)
+            if attempt<2:
+                self.record('stale_search',kind=k,attempt=attempt+1)
+                self.emit(f'จอ 1 ตารางยังไม่ตรงกับ {s.NAMES[k]} • ค้นหาใหม่ {attempt+1}/2')
+        im.save(self.log/f'search-{k}-{time.time_ns()}.png')
+        raise Halt('จอ 1 ผลค้นหายังไม่ตรงกับ '+s.NAMES[k]+' • ไม่เปิดรายการ')
 
     def once(self,n,key,expected):
         if not self.live:

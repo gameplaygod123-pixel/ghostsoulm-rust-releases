@@ -67,6 +67,26 @@ class TimedControlTests(unittest.TestCase):
             b.wait_offer(2,150778)
         self.assertFalse(b.taps)
 
+    def test_search_rechecks_the_result_not_the_text_field(self):
+        b=self.bot
+        typed=[]
+        b.d[1]=type('Input',(),{'text':lambda self,v:typed.append(v)})()
+        old,target=buyer_image('search',3),buyer_image('search',4)
+        with patch('seller.buy_tab',return_value=True),patch.object(b,'shot',side_effect=lambda n:
+                target if b.taps.count((1,867,75))==2 else old):
+            self.assertIs(b.search(4),target)
+        self.assertEqual(typed,[seller.NAMES[4]])
+        self.assertEqual(b.taps,[(1,675,75),(1,867,75),(1,867,75)])
+
+    def test_search_stops_if_the_old_table_stays_visible(self):
+        b=self.bot
+        b.d[1]=type('Input',(),{'text':lambda self,v:None})()
+        b.frame=buyer_image('search',3)
+        with patch('seller.buy_tab',return_value=True),self.assertRaises(Halt):
+            b.search(4)
+        self.assertEqual(b.taps,[(1,675,75)]+[(1,867,75)]*3)
+        self.assertFalse(b.sent)
+
     def test_bad_unit_price_after_five_orders(self):
         b=self.bot
         b.start=180778
