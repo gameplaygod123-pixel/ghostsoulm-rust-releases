@@ -1,4 +1,5 @@
 """One batch at a time. Only a fresh, explicitly enabled session may confirm trades."""
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from datetime import datetime
@@ -34,7 +35,9 @@ class Session:
         self.log = (folder or Path(__file__).resolve().parent/'history') / datetime.now().strftime('%Y%m%d-%H%M%S-%f')
         self.log.mkdir(parents=True,exist_ok=False)
         self.sent = set()
-        self.receipts = set()
+        self.receipts = {}   # (kind, purchase ordinal) -> received quantity
+        self.remaining = {}  # screen -> inventory sizes, in slot order
+        self.lots = {}       # (kind, screen) -> quantity proven by preview
         self.confirmed = set()
         self.budget = 0
         self._paid_row = None
@@ -119,7 +122,7 @@ class Session:
             raise Halt('ต้องเปิด ghost m-1 ถึง ghost m-10 ให้ครบและไม่ซ้ำ')
         def stock(n):
             try:
-                return s.inventory(self.shot(n))
+                return s.inventory_sizes(self.shot(n))
             except ValueError as e:
                 raise Halt(f'จอ {n} {e}') from e
         im = self.shot(1)
@@ -128,15 +131,47 @@ class Session:
         counts=self.parallel(range(2,11),stock)
         if not s.buy_tab(self.shot(1)):
             raise Halt('จอ 1 ออกจากแท็บซื้อระหว่างตรวจหีบ')
-        self.record('scan',stock=counts,budget=sum(counts.values())*s.COST)
+        self.record('scan',stock=counts,budget=sum(map(sum,counts.values()))*s.PRICE)
         return counts
+
+    def start_plan(self,approved):
+        sizes=self.scan()
+        if sizes!=approved:
+            raise Halt('จำนวนหีบรายกองเปลี่ยน กรุณาตรวจใหม่')
+        self.remaining=dict(sizes)
+        self.budget=sum(map(sum,sizes.values()))*s.PRICE
+        return {n:len(stack) for n,stack in sizes.items()}
+
+    def seller_rows(self,n,im):
+        return s.listings(im,{k:self.lots[k,n] for k in s.NAMES if (k,n) in self.lots})
+
+    @property
+    def received_items(self):
+        return sum(self.receipts.values())
+
+    def outstanding(self,k):
+        # The market can reorder equal kinds. Reserve each size only as
+        # many times as that exact size has been successfully listed.
+        counts=Counter(self.lots[k,n] for kind,n in self.confirmed if kind==k)
+        counts.subtract(q for (kind,_),q in self.receipts.items() if kind==k)
+        if any(v<0 for v in counts.values()):
+            raise Halt('จำนวนกล่องที่ซื้อไม่ตรงกับกองที่ลงขาย')
+        return tuple(q for q,v in counts.items() if v>0)
+
+    def check_cleared(self,k,screens):
+        # Compare multisets: equal counts and equal sums alone are insufficient.
+        sold={n:self.lots[k,n] for n in screens}
+        bought=[qty for (kind,_),qty in self.receipts.items() if kind==k]
+        if not sold or Counter(sold.values())!=Counter(bought[-len(sold):]):
+            raise Halt('จำนวนกล่องรายกองฝั่งขายไม่ตรงกับที่รับ หยุดก่อนเริ่มชุดใหม่')
+        self.record('batch_sizes',kind=k,quantities=sold,items=sum(sold.values()))
 
     def check_market(self):
         self.wait(1,s.buy_tab,'แท็บซื้อก่อนลงขาย',5,2)
 
     def ready_stock(self,n,im):
         try:
-            return s.inventory(im)>0
+            return bool(self.remaining[n]) and s.inventory_sizes(im)==self.remaining[n]
         except ValueError:
             return False
 
@@ -144,6 +179,7 @@ class Session:
         # The success toast covers the first icon for several frames. Never
         # open and close the editor just to identify the next box.
         self.wait(n,lambda im:self.ready_stock(n,im),'หีบช่องแรกและจำนวนที่ถูกต้อง',9,2)
+        qty=self.remaining[n][0]
         self.tap(n,587,135,.42)
         self.wait(n,s.editor,'หน้าใส่ราคา',8,2)
         for x,y in ((730,146),(712,468),(730,185),(804,408),(465,408),(655,468),(655,468),(655,468)):
@@ -152,16 +188,18 @@ class Session:
             self.tap(n,x,y,.23)
         self.wait(n,s.editor,'แป้นตัวเลข')
         self.tap(n,804,468,.4)  # Only opens the review dialog.
-        im=self.wait(n,lambda a:s.preview(a) is not None,'ตรวจชนิด จำนวน 5 ยอด 5,000 และราคาต่อชิ้น 1,000',10,2)
-        k=s.preview(im)
+        im=self.wait(n,lambda a:s.preview(a,qty) is not None,
+                     f'ตรวจชนิด จำนวน {qty} ยอด {qty*s.PRICE:,} และราคาต่อชิ้น {s.PRICE:,} ',10,2)
+        k=s.preview(im,qty)
         if (k,n) in self.sent:
             raise Halt(f'พบกองซ้ำจอ {n} ชนิด {s.NAMES[k]}')
+        self.lots[k,n]=qty
         im.save(self.log/f'preview-{k}-{n}.png')
         return k
 
     def dismiss_preview(self,n):
         im=self.shot(n)
-        if s.preview(im) is not None:
+        if self.remaining.get(n) and s.preview(im,self.remaining[n][0]) is not None:
             self.tap(n,410,450,.6)  # grey cancel on a verified, unsubmitted preview
             im=self.shot(n)
         if s.editor(im):
@@ -215,7 +253,7 @@ class Session:
         self.tap(n,545,450,BUY_POLL if n==1 else .35)
 
     def registered(self,n,k,im):
-        return s.listed(im,k)
+        return s.listed(im,k,self.lots[k,n])
 
     def list_one(self,n,k):
         self.list_group([n],k)
@@ -228,7 +266,8 @@ class Session:
                 or any(n not in range(2,11) or (k,n) in self.sent for n in group)):
             raise Halt('จอหรือชนิดหีบไม่ถูกต้อง หรือมีการยืนยันไปแล้ว')
         def validate(n):
-            if s.preview(self.shot(n))!=k:
+            qty=self.lots.get((k,n))
+            if not qty or not self.remaining.get(n) or self.remaining[n][0]!=qty or s.preview(self.shot(n),qty)!=k:
                 raise Halt(f'จอ {n} ป๊อปอัปขายเปลี่ยนก่อนยืนยัน')
         # The last preview check is a group barrier. No seller may submit
         # while another screen is still being validated, including screen 10.
@@ -245,32 +284,42 @@ class Session:
         im.save(self.log/f'listed-{k}-{n}.png')
         with self.lock:
             self.confirmed.add((k,n))
-        self.record('listed',screen=n,kind=k)
+            self.remaining[n]=self.remaining[n][1:]
+        self.record('listed',screen=n,kind=k,quantity=self.lots[k,n])
 
-    def wait_offer(self,k):
+    def wait_offer(self,k,sizes):
+        if not sizes:
+            raise Halt('ไม่มีจำนวนกองที่ยืนยันแล้วสำหรับหีบชนิดนี้')
         deadline=time.monotonic()+14
         refresh=time.monotonic()+2
         fast_until=refresh
-        attempts=stable=0
+        attempts=0
+        candidate=None
         # Reuse the first view of the next row only after the reward closed.
         previous,self._paid_row=self._paid_row,None
-        if previous is not None and previous[0]==k:
+        if previous is not None and previous[0]==k and previous[2] in sizes:
             age=time.monotonic()-previous[1]
             if 0<=age<.25:
-                stable=1
+                candidate=previous[2]
                 self.pause(max(0,BUY_STABLE-age))
         late_dismissed=False
         reason='image'
         while time.monotonic()<deadline:
             im=self.shot(1)
-            reason='loading' if s.loading(im) else buyer.mismatch(im,'listing',k)
-            if not reason:
-                stable+=1
-                if stable>=2:
-                    return
-                self.pause(BUY_STABLE)
-                continue
-            stable=0
+            reason='loading'
+            if not s.loading(im):
+                matches=[]
+                for qty in sizes:
+                    reason=buyer.mismatch(im,'listing',k,qty)
+                    if not reason: matches.append(qty)
+                if len(matches)>1:
+                    raise Halt('แถวซื้ออ่านได้หลายจำนวน หยุดก่อนเปิดกอง')
+                if matches:
+                    if candidate==matches[0]: return candidate
+                    candidate=matches[0]
+                    self.pause(BUY_STABLE)
+                    continue
+            candidate=None
             if reason=='loading':
                 self.pause(BUY_POLL)
                 continue
@@ -290,7 +339,7 @@ class Session:
         im.save(self.log/f'offer-{k}-{time.time_ns()}.png')
         raise Halt(f'จอ 1 แถวแรกตรวจไม่ผ่าน ({reason}) • รีเฟรช {attempts} ครั้ง หยุดก่อนซื้อ')
 
-    def settle(self,k,ordinal):
+    def settle(self,k,ordinal,qty):
         # Identical offers can remain visible during NOW LOADING. Only the
         # received-item overlay followed by a live list proves completion.
         key=(k,ordinal)
@@ -328,11 +377,11 @@ class Session:
             good=good+1 if dismiss and listing else 0
             if good>=2:
                 self.check()
-                if buyer.matches(im,'listing',k):
-                    self._paid_row=(k,now)
-                self.receipts.add(key)
+                self.receipts[key]=qty
+                if buyer.matches(im,'listing',k,qty):
+                    self._paid_row=(k,now,qty)
                 self.record('paid',kind=k,ordinal=ordinal,proof='item_received',
-                            price=s.COST,elapsed=round(now-started,3),
+                            quantity=qty,price=s.PRICE*qty,elapsed=round(now-started,3),
                             reward_taps=dismiss,next_row=self._paid_row is not None)
                 im.save(self.log/f'paid-{k}-{ordinal}.png')
                 return
@@ -344,21 +393,24 @@ class Session:
         raise Halt(f'กอง {ordinal} • {reason} ภายใน 25 วินาที • หยุดโดยไม่กดยืนยันซ้ำ')
 
     def buy_one(self,k,ordinal):
-        if len(self.receipts)>=len(self.confirmed) or (len(self.receipts)+1)*s.COST>self.budget:
+        if len(self.receipts)>=len(self.confirmed) or self.received_items*s.PRICE>=self.budget:
             raise Halt('ถึงจำนวนที่ลงขายหรืองบที่อนุมัติแล้ว')
         if (ordinal!=1+sum(t==k for t,i in self.receipts) or
             ordinal>sum(t==k for t,n in self.confirmed)):
             raise Halt('จำนวนซื้อเกินรายการที่ลงขายจริง')
         if ('buy',k,ordinal) in self.sent:
             raise Halt('ส่งยืนยันกองนี้แล้ว ห้ามซื้อซ้ำ')
-        self.wait_offer(k)
-        self.record('offer_open',kind=k,ordinal=ordinal)
+        qty=self.wait_offer(k,self.outstanding(k))
+        if (self.received_items+qty)*s.PRICE>self.budget:
+            raise Halt('มูลค่าซื้อเกินแผนที่ตรวจไว้')
+        self.record('offer_open',kind=k,ordinal=ordinal,quantity=qty,price=qty*s.PRICE)
         self.tap(1,500,166,BUY_POLL)
-        self.wait(1,lambda im:buyer.matches(im,'purchase',k),'รายละเอียดซื้อ 5 ชิ้น 5,000 ทอง',9,2)
+        self.wait(1,lambda im:buyer.matches(im,'purchase',k,qty),
+                  f'รายละเอียดซื้อ {qty} ชิ้น {qty*s.PRICE:,} ทอง ',9,2)
         self.tap(1,697,465,BUY_POLL)
-        self.wait(1,lambda im:buyer.matches(im,'confirm',k),'ป๊อปอัปซื้อ',9,2)
-        self.once(1,('buy',k,ordinal),lambda im:buyer.matches(im,'confirm',k))
-        self.settle(k,ordinal)
+        self.wait(1,lambda im:buyer.matches(im,'confirm',k,qty),'ป๊อปอัปซื้อ',9,2)
+        self.once(1,('buy',k,ordinal),lambda im:buyer.matches(im,'confirm',k,qty))
+        self.settle(k,ordinal,qty)
 
     def seller_progress(self,k,still_open,received):
         # Require two complete, matching panel scans after a batch of debits.
@@ -368,7 +420,7 @@ class Session:
         def state(n):
             im=self.shot(n)
             if s.empty(im): return 'empty'
-            if s.listed(im,k): return 'listed'
+            if s.listed(im,k,self.lots[k,n]): return 'listed'
             return 'unknown'
         deadline=time.monotonic()+19
         refresh=0
@@ -394,7 +446,7 @@ class Session:
                     and attempts<len(SELL_REFRESH_DELAYS) and time.monotonic()>=refresh):
                 def update(n):
                     im=self.shot(n)
-                    if s.listed(im,k):
+                    if s.listed(im,k,self.lots[k,n]):
                         self.tap(n,445,512,0)
                         return True
                 sent=self.parallel(set(still_open)-set(gone),update)
@@ -416,10 +468,7 @@ class Session:
     def _run(self,approved):
         if not self.live:
             raise Halt('ยังไม่ได้ยืนยันเริ่มงาน')
-        stock=self.scan()
-        if stock!=approved:
-            raise Halt('จำนวนกองเปลี่ยน กรุณาตรวจใหม่')
-        self.budget=sum(stock.values())*s.COST
+        stock=self.start_plan(approved)
         if self.sent or self.receipts or self.budget<=0:
             raise Halt('ไม่พบกองใหม่สำหรับรอบนี้')
         pending={}
@@ -438,7 +487,7 @@ class Session:
             wait_seconds=60
             self.record('waiting',kind=k,sellers=group,confirmed_at_epoch=confirmed_at,
                         expected_visible_at_epoch=confirmed_at+wait_seconds)
-            self.emit(f'ตรวจรายการลงขายครบ {len(group)} จอ • {len(group)*s.SIZE} กล่อง')
+            self.emit(f'ตรวจรายการลงขายครบ {len(group)} จอ • {sum(self.lots[k,n] for n in group)} กล่อง')
             for remaining in range(wait_seconds,0,-1):
                 if remaining%10==0:
                     self.emit(f'{s.NAMES[k]} • รอของขึ้นตลาด {remaining} วินาที')
@@ -453,17 +502,19 @@ class Session:
             for i in range(1,len(group)+1):
                 started=time.monotonic()
                 self.buy_one(k,previous+i)
-                self.emit(f'{s.NAMES[k]} • รับของแล้ว {i}/{len(group)} กอง • รวม {len(self.receipts)*s.SIZE} กล่อง'
+                self.emit(f'{s.NAMES[k]} • รับของแล้ว {i}/{len(group)} กอง • รวม {self.received_items} กล่อง'
                           f' • กองนี้ {time.monotonic()-started:.1f} วินาที')
             self.emit(f'{s.NAMES[k]} • ตรวจจอขายทั้งชุด {len(group)} กอง')
             self.seller_progress(k,still_open,len(group))
+            self.check_cleared(k,group)
             for n in group:
                 stock[n]-=1
                 del pending[n]
             self.record('settled',kind=k,sellers=group)
             self.emit(f'{s.NAMES[k]} • ตรวจกองขายค้างแล้ว 0 รายการ')
-        if len(self.receipts)*s.COST!=self.budget or len(self.receipts)!=len(self.confirmed):
+        if (self.received_items*s.PRICE!=self.budget or len(self.receipts)!=len(self.confirmed)
+                or any(self.remaining.values())):
             raise Halt('จำนวนกองที่รับและลงขายไม่ตรงกับแผน')
-        self.record('done',count=len(self.receipts),spent=self.budget)
+        self.record('done',count=len(self.receipts),quantity=self.received_items,spent=self.budget)
         return len(self.receipts)
 

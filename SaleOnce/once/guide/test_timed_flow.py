@@ -18,6 +18,8 @@ import seller
 class ClockSession(TimedSession):
     def __init__(self,folder):
         super().__init__({},lambda line:None,live=True,folder=folder,gap=44)
+        self.remaining={n:(5,) for n in range(2,11)}
+        self.lots={(k,n):5 for k in seller.NAMES for n in self.remaining}
         self.elapsed=0
         self.taps=[]
         self.frame=None
@@ -49,13 +51,13 @@ class TimedControlTests(unittest.TestCase):
         args.remove('--scheduled')
         self.assertFalse(parse(self.root,args).scheduled)
         with redirect_stdout(io.StringIO()):
-            p=Progress(self.root,44,{2:2},True)
+            p=Progress(self.root,44,{2:(5,5)},True)
             for k in (2,3):
                 p(dict(event='preparing',kind=k))
-                p(dict(event='listed',kind=k))
+                p(dict(event='listed',kind=k,quantity=5))
                 p(dict(event='waiting',kind=k,confirmed_at_epoch=44*k,expected_visible_at_epoch=44*k+60))
             p(dict(event='buying',kind=2))
-            p(dict(event='paid',kind=2,ordinal=1))
+            p(dict(event='paid',kind=2,ordinal=1,quantity=5))
         snapshot=json.loads(p.path.read_text(encoding='utf8'))
         self.assertEqual((snapshot['flow_mode'],snapshot['item_type'],snapshot['purchased_listing_count']),
                          ('fast_three_type',2,1))
@@ -63,7 +65,7 @@ class TimedControlTests(unittest.TestCase):
     def test_exact_image_never_refreshes(self):
         b=self.bot
         b.frame=buyer_image('listing',2)
-        b.wait_offer(2)
+        self.assertEqual(b.wait_offer(2,(5,)),5)
         self.assertFalse(b.taps)
 
     def test_search_rechecks_the_result_not_the_text_field(self):
@@ -90,7 +92,7 @@ class TimedControlTests(unittest.TestCase):
         b=self.bot
         b.budget=45000
         b.confirmed={(2,n) for n in range(2,11)}
-        b.receipts={(2,n) for n in range(1,6)}
+        b.receipts={(2,n):5 for n in range(1,6)}
         b.frame=buyer_image('listing',2)
         b.frame.paste('red',(1390,310,1420,354))
         with patch('seller.listing_open',return_value=True):
@@ -116,8 +118,8 @@ class TimedControlTests(unittest.TestCase):
         with patch.object(b,'shot',side_effect=[row,row,banner,banner,row,row]), \
              patch('seller.reward',side_effect=lambda im:im is banner), \
              patch('seller.listing_open',side_effect=lambda im:im is row):
-            b.settle(2,6)
-        self.assertEqual(b.receipts,{(2,6)})
+            b.settle(2,6,5)
+        self.assertEqual(b.receipts,{(2,6):5})
         self.assertEqual(b.taps,[(1,480,514)])
 
     def test_single_final_tap_even_when_listing_lags(self):
@@ -136,6 +138,7 @@ class TimedControlTests(unittest.TestCase):
     def test_toast_does_not_trigger_repeated_editor_open(self):
         b=self.bot
         b.stock={2:1}
+        del b.lots[4,2]
         b.open_rows={2:(3,)}
         hidden,clear=panel((3,)),panel((3,),stock=1)
         preview=seller_image('sell4')
@@ -144,6 +147,7 @@ class TimedControlTests(unittest.TestCase):
             return preview
         with patch.object(b,'shot',side_effect=shot),patch('seller.editor',return_value=True):
             self.assertEqual(b.prepare(2),4)
+        self.assertEqual(b.lots[4,2],5)
         self.assertEqual(b.taps.count((2,587,135)),1)
         self.assertEqual(b.taps.count((2,804,468)),1)
         self.assertNotIn((2,545,450),b.taps)

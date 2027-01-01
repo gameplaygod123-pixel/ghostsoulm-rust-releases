@@ -17,7 +17,7 @@ class FastChecks(unittest.TestCase):
         self.addCleanup(stack.close)
         self.b=b=ClockSession(Path(stack.enter_context(TemporaryDirectory())))
         stack.enter_context(patch('time.monotonic',side_effect=lambda:b.elapsed))
-        b.budget=seller.COST
+        b.budget=seller.PRICE*5
         b.confirmed={(2,2)}
 
     def test_slow_popups_still_need_two_matching_frames_and_final_recheck(self):
@@ -37,7 +37,7 @@ class FastChecks(unittest.TestCase):
         self.assertFalse(frames)
         self.assertEqual(seen,[0,0,1,1,1,1,1,2,2,2,2])
         self.assertEqual(b.taps,[(1,500,166),(1,697,465),(1,545,450)])
-        settle.assert_called_once_with(2,1)
+        settle.assert_called_once_with(2,1,5)
 
     def test_dialog_changed_just_before_payment(self):
         b=self.b
@@ -69,7 +69,7 @@ class FastChecks(unittest.TestCase):
         changed=row.copy()
         changed.paste('white',(1480,10,1750,96))
         with patch.object(b,'shot',side_effect=[row,changed]) as shot:
-            b.wait_offer(2)
+            b.wait_offer(2,(5,))
         self.assertEqual(shot.call_count,2)
         self.assertFalse(b.taps)
 
@@ -91,29 +91,48 @@ class FastChecks(unittest.TestCase):
         row=buyer_image('listing',2)
         wrong=row.copy()
         wrong.paste('red',(1010,312,1100,358))
-        b._paid_row=(2,b.elapsed)
+        b._paid_row=(2,b.elapsed,5)
         with patch.object(b,'shot',side_effect=[wrong,row,row]) as shot:
-            b.wait_offer(2)
+            b.wait_offer(2,(5,))
         self.assertEqual(shot.call_count,3)
+        self.assertFalse(b.taps)
+
+    def test_new_size_requires_two_fresh_matching_frames(self):
+        b=self.b
+        b._paid_row=(2,b.elapsed,5)
+        def mismatch(frame,stage,kind,qty):
+            self.assertEqual((stage,kind),('listing',2))
+            return '' if frame==qty else 'total/qty'
+        with patch.object(b,'shot',side_effect=[3,5,3,3]) as shot, \
+             patch('seller.loading',return_value=False),patch('buyer.mismatch',side_effect=mismatch):
+            self.assertEqual(b.wait_offer(2,(3,5)),3)
+        self.assertEqual(shot.call_count,4)
+        self.assertFalse(b.taps)
+
+    def test_ambiguous_quantity_never_opens_a_row(self):
+        b=self.b
+        b.frame=buyer_image('listing',2)
+        with patch('buyer.mismatch',return_value=''),self.assertRaises(Halt):
+            b.wait_offer(2,(3,5))
         self.assertFalse(b.taps)
 
     def test_visible_market_row_is_not_a_late_reward(self):
         b=self.b
         b.frame=buyer_image('listing',2)
-        b.receipts.add((2,1))
+        b.receipts[2,1]=5
         with patch('seller.reward',return_value=True),patch('seller.listing_open',return_value=True):
-            b.wait_offer(2)
+            b.wait_offer(2,(5,))
         self.assertFalse(b.taps)
 
     def test_late_overlay_dismissed_once_before_reading_new_price(self):
         b=self.b
         row=buyer_image('listing',2)
         overlay=Image.new('RGB',row.size)
-        b.receipts.add((2,1))
+        b.receipts[2,1]=5
         with patch.object(b,'shot',side_effect=[overlay,overlay,row,row]), \
              patch('seller.reward',side_effect=lambda im:im is overlay), \
              patch('seller.listing_open',side_effect=lambda im:im is row):
-            b.wait_offer(2)
+            b.wait_offer(2,(5,))
         self.assertEqual(b.taps,[(1,480,514)])
 
     def test_loading_above_correct_price_does_not_count_as_a_ready_row(self):
@@ -129,7 +148,7 @@ class FastChecks(unittest.TestCase):
                 white((439,290,521,296))
                 self.assertTrue(seller.loading(loading))
                 with patch.object(b,'shot',side_effect=[loading,loading,row,row]) as shot:
-                    b.wait_offer(2)
+                    b.wait_offer(2,(5,))
                 self.assertEqual(shot.call_count,4)
         self.assertFalse(seller.loading(Image.new('RGB',(960,540),'white')))
         self.assertFalse(b.taps)

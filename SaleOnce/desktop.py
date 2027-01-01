@@ -52,10 +52,10 @@ def build(test=False):
     # Native 540p only. Leave the separate full-resolution path intact.
     replace(0x31f04d,struct.pack('<f',.95),struct.pack('<f',.925))
     old='ขายเต็มจำนวน'.encode()
-    for rva,label in [(0x6ee344,'ขายรอบเดียว'),(0x6f0619,'ลงขาย'),(0x6f1f9a,'กองละ 5 ชิ้น')]:
+    for rva,label in [(0x6ee344,'ขายรอบเดียว'),(0x6f0619,'ลงขาย'),(0x6f1f9a,'ขายเต็มกอง')]:
         replace(rva,old,label.encode().ljust(len(old)))
     old='รองรับ 960×540 และ 1920×1080  •  เปิดแท็บซื้อที่จอแรก และแท็บขายที่จอที่เหลือ'.encode()
-    new='960×540 • จอ 1 ซื้อ จอ 2–10 ขาย • กองละ 5 กล่อง'.encode()
+    new='960×540 • จอ 1 ซื้อ จอ 2–10 ขาย • ขายเต็มกอง'.encode()
     replace(0x6f0693,old,new.ljust(len(old)))
     for rva in (0x6ed907,0x6eef23,0x6ef552,0x6f1329,0x6f400b):
         replace(rva,b'v0.2.5',VERSION.encode())

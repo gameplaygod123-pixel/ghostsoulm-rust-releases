@@ -69,28 +69,29 @@ class SettlementTests(unittest.TestCase):
                                   im.info["observation"] in (ROW, LOADING, EMPTY, AMBIGUOUS)))
         stack.enter_context(patch("seller.loading", side_effect=lambda im:
                                   im.info["observation"] == LOADING))
-        stack.enter_context(patch("buyer.matches", side_effect=lambda im, stage, kind:
+        stack.enter_context(patch("buyer.matches", side_effect=lambda im, stage, kind, qty:
                                   im.info["observation"] in (ROW, LOADING) and
-                                  stage == "listing" and kind == 2))
+                                  stage == "listing" and kind == 2 and qty == 5))
 
     def replay(self, *observations):
         self.bot.frames = list(observations)
-        self.bot.settle(2, 3)
+        self.bot.settle(2, 3, 5)
 
     def assert_paid_once(self, next_row=True):
         b = self.bot
         self.assertEqual(b.sent, {INTENT})
-        self.assertEqual(b.receipts, {(2, 3)})
+        self.assertEqual(b.receipts, {(2, 3): 5})
         paid = [e for e in b.events if e["event"] == "paid"]
         self.assertEqual(len(paid), 1)
         self.assertEqual(tuple(paid[0][k] for k in ("kind", "ordinal", "reward_taps", "next_row")),
                          (2, 3, 1, next_row))
-        self.assertEqual((paid[0]["proof"], paid[0]["price"]), ("item_received", 5000))
+        self.assertEqual((paid[0]["proof"], paid[0]["price"], paid[0]["quantity"]),
+                         ("item_received", 5000, 5))
         self.assertNotIn("before", paid[0])
         self.assertNotIn("after", paid[0])
         self.assertEqual(b.taps, [DISMISS])
         if next_row:
-            self.assertEqual(b._paid_row, (2, b.elapsed))
+            self.assertEqual(b._paid_row, (2, b.elapsed, 5))
         else:
             self.assertIsNone(b._paid_row)
 
@@ -150,7 +151,7 @@ class SettlementTests(unittest.TestCase):
                 b.stop.set()
             original(seconds)
         with patch.object(b, "pause", side_effect=stop_after_dismissal), self.assertRaises(Halt):
-            b.settle(2, 3)
+            b.settle(2, 3, 5)
         self.assert_unpaid(dismissals=1)
 
     def test_duplicate_settlement_never_reconfirms_or_records_twice(self):
@@ -161,7 +162,7 @@ class SettlementTests(unittest.TestCase):
         with self.assertRaises(Halt):
             self.replay(REWARD, ROW, ROW)
         self.assertEqual((b.events, b.reads, b.taps), previous)
-        self.assertEqual(b.receipts, {(2, 3)})
+        self.assertEqual(b.receipts, {(2, 3): 5})
 
 
 if __name__ == "__main__":

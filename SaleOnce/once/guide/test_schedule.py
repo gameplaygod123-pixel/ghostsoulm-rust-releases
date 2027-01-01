@@ -23,8 +23,7 @@ class SchedulingTests(unittest.TestCase):
 
     def test_44s_interval_never_preempts_nine_purchases(self):
         b=self.bot
-        b.stock={n:3 for n in range(2,11)}
-        plan=dict(b.stock)
+        plan={n:(3,5,6) for n in range(2,11)}
         b.scan=lambda:plan
         b.prepare=lambda n:5-b.stock[n]
         b.search=lambda k:None
@@ -37,7 +36,10 @@ class SchedulingTests(unittest.TestCase):
             # Include simulated registration lag in the 60-second timer.
             start=b.elapsed
             events.append(('sell',k,start))
-            b.confirmed.update((k,n) for n in ids)
+            for n in ids:
+                b.lots[k,n]=b.remaining[n][0]
+                b.remaining[n]=b.remaining[n][1:]
+                b.confirmed.add((k,n))
             b.pause(1)
             return start
         def receive():
@@ -46,7 +48,7 @@ class SchedulingTests(unittest.TestCase):
             b.current=k
             events.append(('buy',k,b.elapsed))
             b.pause(5.24 if left%2 else 7.23)
-            b.receipts.add((k,left))
+            b.receipts[k,left]=b.lots[k,left+1]
             if left>1:
                 b.queue[0][1]-=1
             else:
@@ -57,6 +59,9 @@ class SchedulingTests(unittest.TestCase):
         b.list_group=post
         b.receive=receive
         self.assertEqual(b.run(plan),27)
+        self.assertEqual(b.received_items,9*(3+5+6))
+        self.assertEqual(b.budget,b.received_items*1000)
+        self.assertFalse(any(b.remaining.values()))
         sales=[t for event,k,t in events if event=='sell']
         self.assertEqual(len(sales),3)
         self.assertTrue(all(t-s>=44 for s,t in zip(sales,sales[1:])))
@@ -110,6 +115,8 @@ class DispatchTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             b=TimedSession({},gap=44,live=True,folder=Path(folder))
             b.open_rows={n:() for n in range(2,11)}
+            b.remaining={n:(5,) for n in b.open_rows}
+            b.lots={(2,n):5 for n in b.open_rows}
             before=seller_image('sell2')
             after=panel((2,))
             submitted={}
@@ -125,6 +132,7 @@ class DispatchTests(unittest.TestCase):
             b.list_group(range(2,11),2)
             self.assertEqual(set(submitted),set(range(2,11)))
             self.assertEqual(b.confirmed,{(2,n) for n in range(2,11)})
+            self.assertFalse(any(b.remaining.values()))
             with self.assertRaises(Halt):
                 b.list_group(range(2,11),2)
 

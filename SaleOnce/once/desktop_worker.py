@@ -2,7 +2,7 @@
 from pathlib import Path
 import argparse, contextlib, os, signal, sys, json, re, threading, time, msvcrt, ctypes
 from devices import discover
-from seller import NAMES, SIZE, COST
+from seller import NAMES, PRICE
 from flow import Session, Halt
 from timed import TimedSession
 
@@ -14,7 +14,7 @@ class Progress:
         self.path=self.folder/'trade_state.json'
         self.lock=threading.Lock()
         self.rows={}
-        self.planned=sum(stock.values())
+        self.planned=sum(map(len,stock.values()))
         for k,title in {1:'[Artisan] หีบอัญมณีเครื่องประดับ',**NAMES}.items():
             self.rows[k]=dict(item_type=k,item_name=title,status='skipped' if k==1 else 'pending',
                 scheduled_confirm_at_epoch=None,confirmed_at_epoch=None,expected_visible_at_epoch=None,
@@ -55,7 +55,7 @@ class Progress:
                 row['status']='preparing'
             elif tag=='listed':
                 row['expected_listing_count']+=1
-                row['quantity']+=SIZE
+                row['quantity']+=event['quantity']
             elif tag=='waiting':
                 self.status='waiting_for_market'
                 row.update(status='waiting_market',confirmed_at_epoch=event['confirmed_at_epoch'],
@@ -142,8 +142,10 @@ def run(home,args,*,dry=False):
             else:
                 session=Session(devices,emit,**options)
             plan=session.scan()
-            total=sum(plan.values())
-            emit(f'จอ 1 ซื้อคืน • จอ 2–10 ขาย • {total} กอง • {total*SIZE} กล่อง • วงเงิน {total*COST:,} ทอง')
+            total=sum(map(len,plan.values()))
+            boxes=sum(map(sum,plan.values()))
+            emit(f'จอ 1 ซื้อคืน • จอ 2–10 ขาย • {total} กอง • {boxes} กล่อง • วงเงิน {boxes*PRICE:,} ทอง')
+            emit('จำนวนกล่องรายกอง • '+' • '.join(f'จอ {n} '+ '/'.join(map(str,qs)) for n,qs in plan.items() if qs))
             if dry:
                 emit('ตรวจจออย่างเดียว • ไม่ส่งคำสั่งสัมผัสหรือซื้อขาย')
                 return
@@ -151,7 +153,7 @@ def run(home,args,*,dry=False):
             emit('ซื้อเร็ว • ตรวจราคาและป๊อปอัปรับของ ไม่อ่านยอดทอง • ตรวจจอขายตอนจบชุด • อาจซื้อของผู้ขายอื่นที่ตั้งราคาเท่ากัน')
             progress=Progress(home,opts.gap,plan,opts.scheduled)
             count=session.run(plan,on_event=progress)
-            emit(f'เสร็จครบ {count} กอง รวม {count*SIZE} กล่อง • ตรวจรายการขายแล้ว')
+            emit(f'เสร็จครบ {count} กอง รวม {session.received_items} กล่อง • ตรวจรายการขายแล้ว')
         except Exception as e:
             if progress:progress({'event':'error'})
             if session:

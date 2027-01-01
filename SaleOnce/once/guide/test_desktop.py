@@ -11,19 +11,20 @@ from desktop_worker import Progress, Halt, validate, parse, monitor
 class DesktopTests(unittest.TestCase):
     def test_counters(self):
         with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as out:
-            p=Progress(tmp,44,{2:1,3:1})
+            p=Progress(tmp,44,{2:(3,),3:(6,)})
             p(dict(event='preparing',kind=2))
-            for _ in range(2): p(dict(event='listed',kind=2))
+            for qty in (3,6): p(dict(event='listed',kind=2,quantity=qty))
             p(dict(event='waiting',kind=2,confirmed_at_epoch=100,expected_visible_at_epoch=160))
             p(dict(event='buying',kind=2))
-            for i in (1,2): p(dict(event='paid',kind=2,ordinal=i))
+            for i,qty in enumerate((6,3),1): p(dict(event='paid',kind=2,ordinal=i,quantity=qty))
             p(dict(event='settled',kind=2))
             p(dict(event='done'))
             lines=out.getvalue().splitlines()
-            self.assertEqual(lines[-5].split('\t'),['TRADE_STATUS','completed','2','10','2','2','160'])
-            self.assertEqual(lines[-3].split('\t'),['TRADE_ROW','2','purchased','100','160','10','2','2'])
+            self.assertEqual(lines[-5].split('\t'),['TRADE_STATUS','completed','2','9','2','2','160'])
+            self.assertEqual(lines[-3].split('\t'),['TRADE_ROW','2','purchased','100','160','9','2','2'])
             snap=json.loads(p.path.read_text(encoding='utf8'))
             self.assertEqual(snap['purchased_listing_count'],2)
+            self.assertEqual(snap['quantity'],9)
             self.assertEqual(snap['fast_schedule'][3]['status'],'skipped')
     def test_wrong_buyer_or_missing_screen(self):
         d={n:SimpleNamespace(index=n) for n in range(1,11)}

@@ -1,0 +1,90 @@
+"""Offline count recognition. No live devices or unmasked screen data."""
+from pathlib import Path
+import sys
+import unittest
+
+from PIL import Image, ImageDraw, ImageEnhance
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from stock_digits import quantity
+
+
+def screen():
+    path = Path(__file__).resolve().parents[1] / "seller-data/empty.png"
+    with Image.open(path) as image:
+        return image.convert("RGB")
+
+
+def badge(image, column, text):
+    """Synthetic block font and exposed grey floor for testing boundary cases."""
+    draw = ImageDraw.Draw(image)
+    end = 614 + column * 81
+    strip = (174, 176, 179, 182, 183, 185, 186, 185, 182, 175, 167, 159, 155, 155, 160)
+    for y, grey in enumerate(strip, 152):
+        draw.line((end-6, y, end+5, y), fill=(grey,)*3)
+    for pos, char in enumerate(text[::-1]):
+        x = end-10*pos
+        draw.rectangle((x-4, 152, x+4, 166), fill=(80,)*3)
+        # Each row is three blocks. A centred stem distinguishes 1 from 7.
+        rows = {
+            "0": ("###", "#.#", "#.#", "#.#", "###"),
+            "1": ("##.", ".#.", ".#.", ".#.", "###"),
+            "2": ("###", "..#", "###", "#..", "###"),
+            "3": ("###", "..#", "###", "..#", "###"),
+            "4": ("#.#", "#.#", "###", "..#", "..#"),
+            "5": ("###", "#..", "###", "..#", "###"),
+            "6": ("###", "#..", "###", "#.#", "###"),
+            "7": ("###", "..#", "..#", "..#", "..#"),
+            "8": ("###", "#.#", "###", "#.#", "###"),
+            "9": ("###", "#.#", "###", "..#", "###"),
+        }[char]
+        for row, (top, bottom) in zip(rows, ((153,155), (156,157), (158,160), (161,163), (164,165))):
+            for bit, dx in zip(row, (-3, 0, 3)):
+                if bit == "#":
+                    draw.rectangle((x+dx-1, top, x+dx+1, bottom), fill=(245,)*3)
+
+
+class StockDigits(unittest.TestCase):
+    def test_existing_fives_and_native_layout(self):
+        image = screen()
+        for frame in (image, image.resize((1920, 1080), Image.Resampling.BILINEAR)):
+            self.assertEqual([quantity(frame, c) for c in range(3)], [5, 5, 5])
+
+    def test_single_chest_and_numeric_labels(self):
+        for count in (*range(1, 11), 12, 18, 21, 37, 48, 90, 99, 100, 108, 123):
+            with self.subTest(count=count):
+                image = screen()
+                badge(image, 0, "" if count == 1 else str(count))
+                self.assertEqual(quantity(image, 0), count)
+                self.assertEqual(quantity(image.resize((1920, 1080), Image.Resampling.BILINEAR), 0), count)
+
+    def test_columns_are_independent(self):
+        image = screen()
+        for col, text in enumerate(("4", "12", "100")):
+            badge(image, col, text)
+        self.assertEqual([quantity(image, col) for col in range(3)], [4, 12, 100])
+
+    def test_unreadable_must_not_become_a_single_chest(self):
+        for fill in (0, 120, 174, 255):
+            image = screen()
+            image.paste((fill,)*3, (606, 151, 621, 169))
+            self.assertIsNone(quantity(image, 0))
+        image = screen()
+        image.paste((200,)*3, (570, 117, 605, 147))
+        self.assertIsNone(quantity(image, 0))
+        self.assertIsNone(quantity(ImageEnhance.Brightness(screen()).enhance(.8), 0))
+
+    def test_reject_bad_labels_and_unsupported_inputs(self):
+        for invalid in ("0", "1", "03", "1000"):
+            image = screen()
+            badge(image, 0, invalid)
+            self.assertIsNone(quantity(image, 0))
+        image = screen()
+        for invalid in (-1, 3, None, 1.0, True):
+            self.assertIsNone(quantity(image, invalid))
+        self.assertIsNone(quantity(image.resize((480, 270)), 0))
+        self.assertIsNone(quantity(None, 0))
+
+
+if __name__ == "__main__":
+    unittest.main()

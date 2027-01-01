@@ -25,14 +25,16 @@ class TimedSession(Session):
 
     def ready_stock(self,n,im):
         try:
-            return s.listings(im)==self.open_rows[n] and s.stock(im)==self.stock[n]>0
+            return (self.seller_rows(n,im)==self.open_rows[n]
+                    and len(self.remaining[n])==self.stock[n]>0
+                    and s.stack_sizes(im)==self.remaining[n])
         except ValueError:
             return False
 
     def registered(self,n,k,im):
         # The newest item is at the top even when the previous item is
         # still being bought. Never accept another type's confirmation.
-        return s.listings(im)==(k,)+self.open_rows[n]
+        return self.seller_rows(n,im)==(k,)+self.open_rows[n]
 
     def reconcile(self,paid=None,received=1):
         """Require the same set of exactly N removals in two complete scans."""
@@ -47,7 +49,7 @@ class TimedSession(Session):
         attempts=0
         candidate=None
         while True:
-            rows=self.parallel(watched,lambda n:s.listings(self.shot(n)))
+            rows=self.parallel(watched,lambda n:self.seller_rows(n,self.shot(n)))
             missing=[]
             unknown=[]
             for n,actual in rows.items():
@@ -70,7 +72,7 @@ class TimedSession(Session):
                     self.record('seller_check',kind=paid,cleared=list(cleared),received=received,
                                 remaining=sum(paid in row for row in self.open_rows.values()),
                                 refreshes=attempts,elapsed=round(time.monotonic()-started,3))
-                    return
+                    return cleared
                 candidate=cleared
             else:
                 candidate=None
@@ -85,7 +87,7 @@ class TimedSession(Session):
                     and attempts<len(SELL_REFRESH_DELAYS) and now>=refresh):
                 def update(n):
                     im=self.shot(n)
-                    if s.sell_tab(s.frame(im)) and s.listings(im)==self.open_rows[n]:
+                    if s.sell_tab(s.frame(im)) and self.seller_rows(n,im)==self.open_rows[n]:
                         self.tap(n,445,512,0)
                         return True
                 refresh_ids=[n for n in watched if n not in missing and paid in self.open_rows[n]]
@@ -127,7 +129,8 @@ class TimedSession(Session):
             self.queue.append([k,len(group),time.monotonic()+60])
             self.record('waiting',kind=k,sellers=group,confirmed_at_epoch=confirmed,
                         expected_visible_at_epoch=confirmed+60)
-            self.emit(f'{s.NAMES[k]} • ตรวจรายการลงขายครบ {len(group)} กอง • รอขึ้นตลาด 60 วินาที')
+            items=sum(self.lots[k,n] for n in group)
+            self.emit(f'{s.NAMES[k]} • ตรวจรายการลงขายครบ {len(group)} กอง • {items} กล่อง • รอขึ้นตลาด 60 วินาที')
         self.reconcile()
 
     def receive(self):
@@ -146,11 +149,12 @@ class TimedSession(Session):
         ordinal=1+sum(kind==k for kind,_ in self.receipts)
         self.record('buying',kind=k,ordinal=ordinal,left=left)
         self.buy_one(k,ordinal)
-        self.emit(f'{s.NAMES[k]} • รับของแล้ว {self.batch_size-left+1}/{self.batch_size} กอง • รวม {len(self.receipts)*s.SIZE} กล่อง'
+        self.emit(f'{s.NAMES[k]} • รับของแล้ว {self.batch_size-left+1}/{self.batch_size} กอง • รวม {self.received_items} กล่อง'
                   f' • กองนี้ {time.monotonic()-started:.1f} วินาที')
         if left==1:
             self.emit(f'{s.NAMES[k]} • ตรวจจอขายทั้งชุด {self.batch_size} กอง')
-            self.reconcile(paid=k,received=self.batch_size)
+            cleared=self.reconcile(paid=k,received=self.batch_size)
+            self.check_cleared(k,cleared)
             self.queue.popleft()
             self.current=None
             self.batch_size=0
@@ -162,14 +166,10 @@ class TimedSession(Session):
     def _run(self,approved):
         if not self.live or self.sent or self.receipts or self.confirmed:
             raise Halt('ต้องเปิดงานใหม่และยืนยันก่อนเริ่ม')
-        stock=self.scan()
-        if stock!=approved:
-            raise Halt('จำนวนกองเปลี่ยน กรุณาตรวจใหม่')
-        self.stock=dict(stock)
-        self.budget=sum(stock.values())*s.COST
+        self.stock=self.start_plan(approved)
         if self.budget<=0:
             raise Halt('ไม่พบกองใหม่สำหรับรอบนี้')
-        self.open_rows={n:() for n in stock}
+        self.open_rows={n:() for n in self.stock}
         deferred=False
         while any(self.stock.values()) or self.queue:
             self.check()
@@ -188,9 +188,9 @@ class TimedSession(Session):
                 self.offer_wave()
             else:
                 self.pause(min(prepare_at,buy_at)-now)
-        if (len(self.receipts)*s.COST!=self.budget or len(self.receipts)!=len(self.confirmed)
-                or any(self.open_rows.values())):
+        if (self.received_items*s.PRICE!=self.budget or len(self.receipts)!=len(self.confirmed)
+                or any(self.open_rows.values()) or any(self.remaining.values())):
             raise Halt('จำนวนกองที่รับและลงขายไม่ตรงกับแผน หรือมีรายการค้าง')
-        self.record('done',count=len(self.receipts),spent=self.budget)
+        self.record('done',count=len(self.receipts),quantity=self.received_items,spent=self.budget)
         return len(self.receipts)
 

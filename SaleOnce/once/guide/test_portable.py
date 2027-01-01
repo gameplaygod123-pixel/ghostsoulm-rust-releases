@@ -71,11 +71,11 @@ class PortableChecks(unittest.TestCase):
                 full = buyer_image(stage, kind)
                 for image in (full, full.resize((960, 540), Image.Resampling.BOX)):
                     with self.subTest(stage=stage, kind=kind, size=image.size):
-                        found = [k for k in KINDS if buyer.matches(image, stage, k)]
+                        found = [k for k in KINDS if buyer.matches(image, stage, k, 5)]
                         self.assertEqual(found, [kind])
                         for other in POSITIONS:
                             if other != stage:
-                                self.assertFalse(buyer.matches(image, other, kind))
+                                self.assertFalse(buyer.matches(image, other, kind, 5))
 
     def test_buyer_rejects_missing_evidence(self):
         for stage, spots in (
@@ -88,12 +88,13 @@ class PortableChecks(unittest.TestCase):
                 with self.subTest(stage=stage, spot=(x, y)):
                     image = buyer_image(stage, 2).resize((960, 540), Image.Resampling.BOX)
                     image.paste((130, 130, 130), (x-4, y-5, x+4, y+5))
-                    self.assertFalse(buyer.matches(image, stage, 2))
+                    self.assertFalse(buyer.matches(image, stage, 2, 5))
 
     def test_inventory_rejects_unreadable_quantity(self):
-        self.assertEqual((seller.SIZE, seller.PRICE, seller.COST), (5, 1000, 5000))
+        self.assertEqual((seller.PRICE, seller.PRICE * 5), (1000, 5000))
         image = seller_image("empty")
         self.assertEqual(seller.inventory(image), 3)
+        self.assertEqual(seller.inventory_sizes(image), (5, 5, 5))
         image.paste((120, 120, 120), (606, 151, 621, 169))
         with self.assertRaises(ValueError):
             seller.inventory(image)
@@ -102,12 +103,12 @@ class PortableChecks(unittest.TestCase):
         for kind in KINDS:
             with self.subTest(kind=kind):
                 preview = seller_image(f"sell{kind}")
-                self.assertEqual(seller.preview(preview), kind)
+                self.assertEqual(seller.preview(preview, 5), kind)
                 preview.paste((120, 120, 120), (590, 214, 620, 236))
                 self.assertIsNone(seller.preview(preview))
                 listed = seller_image(f"listed{kind}")
                 self.assertFalse(seller.empty(listed))
-                self.assertEqual([k for k in KINDS if seller.listed(listed, k)], [kind])
+                self.assertEqual([k for k in KINDS if seller.listed(listed, k, 5)], [kind])
 
     def test_balance_and_obstructed_first_digit(self):
         for amount in (50_000, 45_000, 30_003):

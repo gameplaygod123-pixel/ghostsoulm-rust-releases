@@ -4,6 +4,8 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
+import market_digits
+from seller import REFERENCE_QTY
 
 
 _DATA = Path(__file__).resolve().with_name("buyer-data")
@@ -74,15 +76,15 @@ def _same(a, b):
     return np.max(np.abs(a - b)) <= 5
 
 
-def matches(image: Image.Image, stage: str, kind: int) -> bool:
-    """Verify one stage and kind, including 5 pieces at 1,000 gold each.
+def matches(image: Image.Image, stage: str, kind: int, qty=REFERENCE_QTY) -> bool:
+    """Verify the selected stack at 1,000 gold per item.
 
     Search verifies the item. The caller checks receipt of the purchase.
     """
-    return mismatch(image, stage, kind) == ""
+    return mismatch(image, stage, kind, qty) == ""
 
 
-def mismatch(image: Image.Image, stage: str, kind: int) -> str:
+def mismatch(image: Image.Image, stage: str, kind: int, qty=REFERENCE_QTY) -> str:
     """Return the first failed field, or an empty string for a complete match."""
     if not isinstance(image, Image.Image) or image.size not in (_NATIVE, _FULL):
         return "image"
@@ -90,6 +92,9 @@ def mismatch(image: Image.Image, stage: str, kind: int) -> str:
         return "kind"
     if not isinstance(stage, str) or stage not in _BOXES:
         return "stage"
+    if type(qty) is not int or qty<1:
+        return "qty"
+    variable=stage!="search" and qty!=REFERENCE_QTY
     native = image.size == _NATIVE
     # A native capture or a downsampled archival capture must use a single
     # consistent reconstruction for all fields of the same screenshot.
@@ -97,7 +102,17 @@ def mismatch(image: Image.Image, stage: str, kind: int) -> str:
     direct = True
     try:
         for field, (x, y, right, bottom) in _BOXES[stage].items():
+            # The first row shows the count on the icon. Its two prices
+            # determine quantity. Both following dialogs also show it as text.
+            if variable and field in ("qty","total"):
+                continue
             full, reduced = _samples(stage, field, kind if field == "name" else 0)
+            if variable and field=="icon":
+                # Ignore only the lower strip where the game's count is drawn.
+                strip=18
+                bottom-=strip
+                full=full[:-2*strip]
+                reduced=tuple(t[:-strip] for t in reduced)
             if not native:
                 region = image.crop((2*x, 2*y, 2*right, 2*bottom)).convert("RGB")
                 if not _same(np.asarray(region, dtype=np.int16), full):
@@ -113,6 +128,8 @@ def mismatch(image: Image.Image, stage: str, kind: int) -> str:
                 modes = {m for m in modes if _same(sample, reduced[m])}
             if not direct and not modes:
                 return field
+        if variable and not market_digits.matches(image,stage,qty):
+            return "total/qty"
     except (OSError, ValueError):
         return field
     return ""

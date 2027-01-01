@@ -1,14 +1,17 @@
-"""Image checks for 5-box listings on the Thai 960x540 market."""
+"""Image checks for full-stack listings on the Thai 960x540 market."""
 from pathlib import Path
 from functools import lru_cache
 import numpy as np
 from PIL import Image
+import market_digits
+import stock_digits
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / 'seller-data'
 NAMES = {2:'หีบอัญมณีเครื่องประดับ', 3:'หีบอัญมณีเกราะ', 4:'หีบอัญมณีอาวุธ'}
-PRICE, SIZE = 1000, 5
-COST = PRICE * SIZE
+PRICE = 1000
+# Reference images shipped with the original detector contain five items.
+REFERENCE_QTY = 5
 
 def frame(image):
     if image.size == (1920,1080):
@@ -44,12 +47,17 @@ def empty(image):
             and np.abs(a[141:454,25:523] - ref('empty')[141:454,25:523]).mean() < 3)
 
 def inventory(image):
+    return len(inventory_sizes(image))
+
+def inventory_sizes(image):
     if not empty(image):
         raise ValueError('ต้องอยู่แท็บขายที่ว่าง 0/20 และเลือกหมวดกล่อง')
-    return _inventory_count(frame(image))
+    return stack_sizes(image)
 
-def _inventory_count(a):
-    n = 0
+def stack_sizes(image):
+    """Read each consecutive ordinary chest, in the game's inventory order."""
+    a=frame(image)
+    sizes=[]
     for col in range(4):
         offset=81*col
         rect=(570,117,605,151)
@@ -59,17 +67,17 @@ def _inventory_count(a):
             break
         if col == 3:
             raise ValueError('พบเกินสามกอง กรุณาแยกหีบ Artisan ออกก่อน')
-        count = crop(a,(606+offset,151,621+offset,169))
-        if corr(count,crop(ref('empty'),(606,151,621,169))) < .90:
-            raise ValueError('มีหีบที่ไม่ใช่กองละ 5 ชิ้น')
-        n += 1
-    return n
+        qty=stock_digits.quantity(image,col)
+        if type(qty) is not int or qty<1:
+            raise ValueError(f'อ่านจำนวนหีบช่อง {col+1} ไม่ชัด')
+        sizes.append(qty)
+    return tuple(sizes)
 
 def stock(image):
-    """Count the same 5-box stacks with zero to three verified rows pending."""
+    """Count stacks with zero to three verified rows pending."""
     if listings(image) is None:
         raise ValueError('ยืนยันรายการขายทั้งหมดหรือหมวดกล่องไม่ได้')
-    return _inventory_count(frame(image))
+    return len(stack_sizes(image))
 
 def editor(image):
     a = frame(image)
@@ -82,8 +90,10 @@ def editor(image):
             and corr(a[48:92,112:155],b[48:92,112:155]) > .86
             and corr(a[459:485,701:739],b[459:485,701:739]) > .75)
 
-def preview(image):
+def preview(image,qty=REFERENCE_QTY):
     """Return the actual kind only when title, buttons, icon and all numbers agree."""
+    if type(qty) is not int or qty<1: return None
+    original=image
     if image.size == (960,540):
         image=image.resize((1920,1080),Image.Resampling.BILINEAR)
     a = frame(image)
@@ -92,7 +102,12 @@ def preview(image):
             (415,60,548,88),(354,110,412,167),(355,435,600,463),
             (340,186,455,237),(342,269,468,342))):
         return None
-    for rect in ((590,188,620,209),(578,214,620,236),(578,271,620,293)):
+    fields=[(578,271,620,293)]  # unit price, always 1,000
+    if qty==REFERENCE_QTY:
+        fields.extend(((590,188,620,209),(578,214,620,236)))
+    elif not market_digits.matches(original,'preview',qty):
+        return None
+    for rect in fields:
         obs,expected = crop(a,rect),crop(b,rect)
         # Check the worst five-pixel-wide patch, as well as the whole field.
         # A single wrong digit must not be hidden by the surrounding whitespace.
@@ -102,9 +117,11 @@ def preview(image):
     matches = [k for k in NAMES if same(a,ref('sell'+str(k)),(424,123,605,156),.945,8)]
     return matches[0] if len(matches)==1 else None
 
-def listed(image,kind):
+def listed(image,kind,qty=REFERENCE_QTY):
     if type(kind) is not int or kind not in NAMES:
         return False
+    if qty!=REFERENCE_QTY:
+        return listings(image,{kind:qty})==(kind,)
     a = frame(image)
     b = ref('listed'+str(kind))
     # Only compare the first listing. Ignore the transient success toast.
@@ -129,25 +146,36 @@ def _number_matches(a, b, rect, peak, column):
     return (corr(src,dst) >= .98 and diff.max() <= peak
             and diff.mean(0).max() <= column)
 
-def _row_kind(a, index):
+def _row_kind(a, index, image, expected):
     row = a[index*_ROW_PITCH:]
     digits = ref(_COUNTERS[index+1])
     common = ref('listed2')
-    # Ignore the short-lived "listed" toast above the row. Verify the
-    # quantity twice (icon and label), the entire price and the cancel button.
-    if not (same(row,common,(27,154,74,196),.94,10)
-            and same(row,common,(411,163,509,189),.96,10)
-            and _number_matches(row,digits,(60,181,78,203),35,13)
-            and _number_matches(row,digits,(84,181,159,204),16,4)
-            and _number_matches(row,digits,(266,164,374,191),24,6)):
+    # Ignore the toast above the row. Verify the quantity label, entire
+    # price and cancel button. The reference row also has a fixed badge.
+    if not (same(row,common,(27,154,74,181),.94,10)
+            and same(row,common,(411,163,509,189),.96,10)):
         return None
     kinds = [k for k in NAMES
              if same(row,ref(f'listed{k}'),(84,152,225,175),.945,10)
              and same(row,ref(f'listed{k}'),(157,152,225,175),.90,10)]
-    return kinds[0] if len(kinds) == 1 else None
+    if len(kinds)!=1:
+        return None
+    kind=kinds[0]
+    qty=REFERENCE_QTY if expected is None else expected.get(kind)
+    if type(qty) is not int or qty<1: return None
+    if qty==REFERENCE_QTY:
+        if not (same(row,common,(27,154,74,196),.94,10)
+                and _number_matches(row,digits,(60,181,78,203),35,13)
+                and _number_matches(row,digits,(84,181,159,204),16,4)
+                and _number_matches(row,digits,(266,164,374,191),24,6)):
+            return None
+    elif not market_digits.matches(image,'listed',qty,row=index):
+        return None
+    return kind
 
-def listings(image):
+def listings(image,expected=None):
     """Top-to-bottom kinds, () for an empty seller tab or None if uncertain."""
+    original=image
     if image.size == (960,540):
         image = image.resize((1920,1080),Image.Resampling.BILINEAR)
     a = frame(image)
@@ -164,7 +192,7 @@ def listings(image):
     tail = (25,143+count*_ROW_PITCH,523,449)
     if np.max(np.abs(crop(a,tail)-crop(ref('empty'),tail))) > 6:
         return None
-    rows = tuple(_row_kind(a,i) for i in range(count))
+    rows = tuple(_row_kind(a,i,original,expected) for i in range(count))
     return None if None in rows else rows
 
 def buy_tab(image):

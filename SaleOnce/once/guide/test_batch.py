@@ -36,7 +36,7 @@ class BatchTests(unittest.TestCase):
         sell=panel((),3)
         b.shot=lambda n:buy if n==1 else sell
         with patch('balance.read_gold',side_effect=AssertionError('unexpected header read')):
-            self.assertEqual(b.scan(),{n:3 for n in range(2,11)})
+            self.assertEqual(b.scan(),{n:(5,5,5) for n in range(2,11)})
             b.check_market()
             buy.paste('black',(0,58,930,92))
             with self.assertRaises(Halt): b.scan()
@@ -78,13 +78,51 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(b.taps.count((1,545,450)),9)
         self.assertEqual(b.taps.count((1,500,166)),9)
         self.assertEqual(b.taps.count((1,480,514)),9)
-        self.assertEqual(len(b.receipts),9)
+        self.assertEqual(b.receipts,{(2,i):5 for i in range(1,10)})
+        self.assertEqual(b.received_items,45)
         self.assertEqual(b.open_rows,{n:(3,) for n in range(2,11)})
         self.assertEqual([e['price'] for e in self.events if e['event']=='paid'],[5000]*9)
         self.assertEqual([e['cleared'] for e in self.events if e['event']=='seller_check'],
                          [list(range(2,11))])
         for i in range(1,9):
             self.assertLess(times['offer_open',i+1]-times['paid',i],.1)
+
+    def test_unchanged_total_cannot_hide_reordered_inventory(self):
+        b=self.b
+        plan={2:(3,5),3:(6,)}
+        b.scan=lambda:{2:(5,3),3:(6,)}
+        with self.assertRaises(Halt):
+            b.run(plan)
+        self.assertFalse(b.taps)
+        self.assertFalse(b.sent)
+
+    def test_receipts_consume_only_the_matching_size_and_kind(self):
+        b=self.b
+        b.lots={(2,2):3,(2,3):7,(2,4):3,(3,2):7,(2,5):8}
+        b.confirmed={(2,2),(2,3),(2,4),(3,2)}
+        self.assertCountEqual(b.outstanding(2),(3,7))
+        b.receipts[2,1]=7
+        b.receipts[2,2]=3
+        self.assertEqual(b.outstanding(2),(3,))
+        self.assertEqual(b.outstanding(3),(7,))
+        self.assertEqual(b.received_items,10)
+        b.receipts[2,3]=3
+        self.assertEqual(b.outstanding(2),())
+        b.receipts[2,3]=7
+        with self.assertRaises(Halt):
+            b.outstanding(2)
+
+    def test_larger_offer_exceeding_the_remaining_budget_is_never_opened(self):
+        b=self.b
+        b.lots={(2,2):3,(2,3):7}
+        b.confirmed=set(b.lots)
+        b.receipts[2,1]=3
+        b.budget=9*seller.PRICE
+        with patch.object(b,'wait_offer',return_value=7) as offer,self.assertRaises(Halt):
+            b.buy_one(2,2)
+        offer.assert_called_once_with(2,(7,))
+        self.assertFalse(b.taps)
+        self.assertFalse(b.sent)
 
     def test_next_price_changed_after_previous_reward(self):
         b=self.b
@@ -94,11 +132,11 @@ class BatchTests(unittest.TestCase):
         b.sent.add(('buy',2,1))
         with patch('seller.reward',side_effect=lambda im:not b.taps), \
              patch('seller.listing_open',side_effect=lambda im:bool(b.taps)):
-            b.settle(2,1)
+            b.settle(2,1,5)
             b.frame.paste('red',(1390,310,1420,354))
             with self.assertRaisesRegex(Halt,'unit'):
                 b.buy_one(2,2)
-        self.assertEqual(b.receipts,{(2,1)})
+        self.assertEqual(b.receipts,{(2,1):5})
         self.assertEqual(b.taps,[(1,480,514)]+[(1,870,512)]*2)
 
     def test_partial_update_refreshes_only_uncleared_sellers(self):
