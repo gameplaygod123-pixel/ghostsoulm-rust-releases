@@ -19,17 +19,38 @@ def build(test=False):
     target.mkdir(exist_ok=True)
     image=bytearray(src)
     def replace(rva,original,new):
-        off=rva-(0xc00 if rva<0x60000 else 0x2400)
+        off=rva-(0xc00 if 0x1000<=rva<0x6e4400 else 0x2400)
         need(len(original)==len(new) and src[off:off+len(original)]==original)
         image[off:off+len(original)]=new
     subprocess.run(['rustc','--crate-type','lib','--emit=obj','-Copt-level=s','sales_path.rs','-o',str(target/'sales_path.obj')],cwd=BASE,check=True)
     code=(target/'sales_path.obj').read_bytes()
     need(code[20:25]==b'.text')
     size,pointer,rel=struct.unpack_from('<III',code,36)
-    need(size==0x113 and not rel)
-    picker=code[pointer:pointer+size]
+    need(size>0x1c0 and not rel)
+    picker=code[pointer:pointer+0x113]
     replace(0x4bb06,bytes.fromhex('4d85e4742631d24d89e0e85ba258004885c00f84be0e00004989c54889c14c89f24d89e0e8b96c6900eb0641bd010000004c89a42400010000'),picker[:57])
     replace(0x4bbf6,bytes.fromhex('4885ff7412e8384269004889c131d24d89f0e8f341690041bc0800000041b808000000'),picker[0xf0:])
+    # Lv.60 scanner in this exact baseline. The leaf fits in existing .text
+    # padding; no change to file size, section permissions or data offsets.
+    gate=code[pointer+0x120:pointer+0x1c0]
+    need(src[0x188:0x18d]==b'.text' and
+         struct.unpack_from('<IIII',src,0x190)==(0x6e3348,0x1000,0x6e3400,0x400))
+    start=0x6e4350
+    need(start+len(gate)<=0x6e4400)
+    replace(start,bytes(len(gate)),gate)
+    image[0x190:0x194]=struct.pack('<I',start+len(gate)-0x1000)
+    dispatch=0x2d1aca
+    replace(dispatch,bytes.fromhex('8b8424e0000000'),
+            b'\xe8'+struct.pack('<i',start-dispatch-5)+b'\x90\x90')
+    # Wait for inertial scrolling to finish. Re-use the original delay
+    # multiplier, three claim attempts and two-frame CLEAR verification.
+    need(struct.unpack_from('<d',src,0x844d90-0x2400)==(1.5,))
+    replace(0x2d19c4,bytes.fromhex('f20f593d24305700'),
+            bytes.fromhex('f20f593d')+struct.pack('<i',0x844d90-0x2d19cc))
+    for rva in (0x2d1ae1,0x2d1d0c):
+        replace(rva,bytes.fromhex('83ff01'),bytes.fromhex('83ff0a'))
+    # Native 540p only. Leave the separate full-resolution path intact.
+    replace(0x31f04d,struct.pack('<f',.95),struct.pack('<f',.925))
     old='ขายเต็มจำนวน'.encode()
     for rva,label in [(0x6ee344,'ขายรอบเดียว'),(0x6f0619,'ลงขาย'),(0x6f1f9a,'กองละ 5 ชิ้น')]:
         replace(rva,old,label.encode().ljust(len(old)))

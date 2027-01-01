@@ -75,6 +75,12 @@ def write_zip(target, entries):
 
 
 def build_bundle(source, work, offline):
+    # Test the same scanner logic assembled into the desktop against moving
+    # and stationary rows. These tests never connect to an emulator.
+    check = work / "creator-tests.exe"
+    subprocess.run(["rustc", "--edition=2021", "--test", "sales_path.rs", "-o", check],
+                   cwd=BASE, check=True, timeout=120)
+    subprocess.run([check], cwd=BASE, check=True, timeout=30)
     for script in ("build-runtime.smoke.py", *sorted((BASE/"once/guide").glob("test_*.py"))):
         subprocess.run([checked_file(PYTHON), "-I", "-B", "-X", "utf8", "-u", BASE / script],
                        cwd=BASE, check=True, timeout=180)
