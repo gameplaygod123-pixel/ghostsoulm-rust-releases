@@ -1,0 +1,131 @@
+"""Offline tests for continuous purchases and end-of-batch seller proof."""
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from test_timed_flow import ClockSession, Halt, buyer_image, panel
+from test_portable import gold_image
+from PIL import Image
+import seller
+
+
+def listing(balance,kind=2):
+    im=buyer_image('listing',kind)
+    im.paste(gold_image(balance).crop((0,0,1920,180)),(0,0))
+    return im
+
+
+class BatchTests(unittest.TestCase):
+    def setUp(self):
+        stack=ExitStack()
+        self.addCleanup(stack.close)
+        self.b=b=ClockSession(Path(stack.enter_context(TemporaryDirectory())))
+        stack.enter_context(patch('time.monotonic',side_effect=lambda:b.elapsed))
+        self.events=[]
+        b._on_event=self.events.append
+
+    def test_nine_gold_proofs_and_no_seller_io_between_them(self):
+        b=self.b
+        b.queue.append([2,9,0])
+        b.open_rows={n:(3,2) for n in range(2,11)}
+        b.confirmed={(2,n) for n in b.open_rows}
+        b.start=b.budget=85000
+        b.search=lambda k:None
+        search=buyer_image('search',2)
+        purchase=buyer_image('purchase',2)
+        confirm=buyer_image('confirm',2)
+        banner=Image.new('RGB',(960,540))
+        old,new=panel((3,2)),panel((3,))
+        offers=[listing(b.start-5000*i) for i in range(10)]
+        seller_reads=[]
+        def shot(n):
+            charged=b.taps.count((1,545,450))
+            if n!=1:
+                seller_reads.append(charged)
+                return new if charged==9 else old
+            if not b.taps:return search
+            last=b.taps[-1]
+            if last==(1,545,450):return banner
+            if last==(1,500,166):
+                if len(b.taps)>1 and b.taps[-2]==(1,545,450):return offers[charged]
+                return purchase
+            if last==(1,697,465):return confirm
+            return offers[charged]
+        b.shot=shot
+        times={}
+        b._on_event=lambda e:(self.events.append(e),times.update({(e['event'],e.get('ordinal')):b.elapsed}))
+        with patch('seller.search_enabled',return_value=True), \
+             patch('seller.reward',side_effect=lambda im:im is banner), \
+             patch('seller.listing_open',side_effect=lambda im:im in offers):
+            while b.queue:b.receive()
+        self.assertEqual(set(seller_reads),{0,9})
+        self.assertEqual(b.taps.count((1,545,450)),9)
+        self.assertEqual(b.taps.count((1,500,166)),18)
+        self.assertEqual(len(b.receipts),9)
+        self.assertEqual(b.open_rows,{n:(3,) for n in range(2,11)})
+        self.assertEqual([e['after'] for e in self.events if e['event']=='paid'],
+                         list(range(80000,35000,-5000)))
+        self.assertEqual([e['cleared'] for e in self.events if e['event']=='seller_check'],
+                         [list(range(2,11))])
+        for i in range(1,9):
+            self.assertLess(times['offer_open',i+1]-times['paid',i],.1)
+
+    def test_next_price_changed_after_previous_exact_balance(self):
+        b=self.b
+        b.start=85000
+        b.budget=10000
+        b.confirmed={(2,2),(2,3)}
+        b.frame=listing(80000)
+        with patch('seller.reward',return_value=False),patch('seller.listing_open',return_value=True):
+            b.settle(2,1,85000)
+            b.frame.paste('red',(1390,310,1420,354))
+            with self.assertRaisesRegex(Halt,'unit'):
+                b.buy_one(2,2)
+        self.assertEqual(b.receipts,{(2,1)})
+        self.assertEqual(b.taps,[(1,870,512)]*2)
+
+    def test_partial_update_refreshes_only_uncleared_sellers(self):
+        b=self.b
+        b.open_rows={2:(4,3),3:(4,3),4:(4,)}
+        old,done=panel((4,3)),panel((4,))
+        b.shot=lambda n:old if n==3 and not b.taps else done
+        b.reconcile(paid=3,received=2)
+        self.assertEqual(b.open_rows,{2:(4,),3:(4,),4:(4,)})
+        self.assertEqual(b.taps,[(3,445,512)])
+
+    def test_inconsistent_cleared_sellers_are_not_accepted(self):
+        b=self.b
+        b.open_rows={2:(3,2),3:(3,2),4:(3,2)}
+        old,done=panel((3,2)),panel((3,))
+        b.shot=lambda n:old if n==(4 if b.elapsed<.05 else 2) else done
+        b.reconcile(paid=2,received=2)
+        self.assertGreaterEqual(b.elapsed,.2)
+        self.assertEqual(b.open_rows,{2:(3,2),3:(3,),4:(3,)})
+
+    def test_unmatched_batch_cannot_continue(self):
+        b=self.b
+        b.open_rows={2:(3,2),3:(3,2),4:(3,2)}
+        b.frame=panel((3,))
+        with self.assertRaises(Halt):
+            b.reconcile(paid=2,received=2)
+        b.frame=panel((2,))
+        with self.assertRaises(Halt):
+            b.reconcile(paid=2,received=3)
+        self.assertFalse(b.taps)
+        self.assertFalse(self.events)
+
+    def test_single_round_checks_all_sellers_after_batch(self):
+        b=self.b
+        old,new=panel((2,)),panel(())
+        b.shot=lambda n:old if n==2 and not b.taps else new
+        self.assertEqual(b.seller_progress(2,{2,3,4},3),set())
+        self.assertEqual(b.taps,[(2,445,512)])
+        self.assertEqual(self.events[-1]['cleared'],[2,3,4])
+
+
+if __name__=='__main__':
+    unittest.main()

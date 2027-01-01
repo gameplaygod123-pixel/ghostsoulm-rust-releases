@@ -12,9 +12,9 @@ from balance import read_gold
 import buyer
 import seller as s
 
-# About one frame on a 15 fps buyer, in addition to capture and touch time.
-# These are polling intervals, not deadlines. Require fresh captures every time.
-BUY_POLL = .08
+# Poll transitions quickly, but keep two matching samples one 15 fps frame apart.
+BUY_POLL = .04
+BUY_STABLE = .067
 SELL_POLL = .10
 MAX_SELLERS = 9
 # Re-read between attempts. Keep a late third chance if the game throttles
@@ -39,6 +39,7 @@ class Session:
         self.confirmed = set()
         self.budget = 0
         self.start = 0
+        self._paid_row = None
 
     def record(self,event,**kwargs):
         entry = dict(time=datetime.now().isoformat(timespec='milliseconds'),event=event,**kwargs)
@@ -84,7 +85,8 @@ class Session:
             if time.monotonic()>=deadline:
                 im.save(self.log/f'check-{n}-{time.time_ns()}.png')
                 raise Halt(f'จอ {n} รอ{description}เกิน {timeout} วินาที')
-            self.pause(BUY_POLL if n==1 else .23)
+            delay=BUY_STABLE if matches else BUY_POLL
+            self.pause(delay if n==1 else .23)
 
     def parallel(self,ids,fn):
         ids=sorted(ids)
@@ -253,7 +255,16 @@ class Session:
     def wait_offer(self,k,balance):
         deadline=time.monotonic()+14
         refresh=time.monotonic()+2
+        fast_until=refresh
         attempts=stable=0
+        # The last frame proving the debit can also prove the first
+        # observation of the next row. Always re-read before tapping it.
+        previous,self._paid_row=self._paid_row,None
+        if previous is not None and previous[:2]==(k,balance):
+            age=time.monotonic()-previous[2]
+            if 0<=age<.25:
+                stable=1
+                self.pause(max(0,BUY_STABLE-age))
         late_dismissed=False
         reason='image'
         while time.monotonic()<deadline:
@@ -264,14 +275,14 @@ class Session:
                 stable+=1
                 if stable>=2:
                     return
-                self.pause(BUY_POLL)
+                self.pause(BUY_STABLE)
                 continue
             stable=0
             # A late reward can cover the next row after gold has settled.
             # Dismiss only a verified overlay, never a visible market row.
             if (self.receipts and not late_dismissed and amount is None
                     and s.reward(im) and not s.listing_open(im)):
-                self.tap(1,500,166,.12)
+                self.tap(1,500,166,BUY_POLL)
                 late_dismissed=True
                 continue
             if reason!='balance' and attempts<2 and time.monotonic()>=refresh and s.listing_open(im):
@@ -280,7 +291,7 @@ class Session:
                 self.emit(f'จอ 1 ตรวจ {reason} ไม่ผ่าน • รีเฟรช {attempts}/2')
                 self.tap(1,870,512,.7)
                 refresh=time.monotonic()+3.5
-            self.pause(.25)
+            self.pause(BUY_POLL if time.monotonic()<fast_until else .18)
         im.save(self.log/f'offer-{k}-{time.time_ns()}.png')
         if reason=='balance':
             self.record('offer_balance_timeout',kind=k,expected=balance,observed=amount)
@@ -291,6 +302,7 @@ class Session:
         # A confirmation is irreversible. Observe the existing purchase for
         # the entire settlement window; never resubmit or refresh here.
         key=(k,ordinal)
+        self._paid_row=None
         if key in self.receipts:
             raise Halt('ผลยืนยันซ้ำ')
         started=time.monotonic()
@@ -312,11 +324,11 @@ class Session:
             if s.reward(im):
                 good=0
                 if dismiss<4 and now>=again:
-                    self.tap(1,500,166,.12)
+                    self.tap(1,500,166,BUY_POLL)
                     dismiss+=1
-                    again=time.monotonic()+.85
+                    again=time.monotonic()+.45
                 else:
-                    self.pause(.12)
+                    self.pause(BUY_POLL)
                 continue
             current=read_gold(im) if s.listing_open(im) else None
             if current is not None:
@@ -330,12 +342,15 @@ class Session:
             good=good+1 if current==after else 0
             if good>=2:
                 self.check()
+                if buyer.matches(im,'listing',k):
+                    self._paid_row=(k,after,now)
                 self.receipts.add(key)
                 self.record('paid',kind=k,ordinal=ordinal,before=before,after=after,
-                            elapsed=round(now-started,3),irregular_frames=irregular)
+                            elapsed=round(now-started,3),irregular_frames=irregular,
+                            reward_taps=dismiss,next_row=self._paid_row is not None)
                 im.save(self.log/f'paid-{k}-{ordinal}.png')
                 return
-            self.pause(.10 if good or now-started<3 else .25)
+            self.pause(BUY_STABLE if good else (BUY_POLL if now-started<3 else .25))
         if im is not None:
             im.save(self.log/f'unsettled-{k}-{ordinal}.png')
         self.record('payment_unverified',kind=k,ordinal=ordinal,before=before,expected=after,
@@ -352,6 +367,7 @@ class Session:
             raise Halt('จำนวนซื้อเกินรายการที่ลงขายจริง')
         before=self.start-len(self.receipts)*s.COST
         self.wait_offer(k,before)
+        self.record('offer_open',kind=k,ordinal=ordinal)
         self.tap(1,500,166,BUY_POLL)
         self.wait(1,lambda im:buyer.matches(im,'purchase',k),'รายละเอียดซื้อ 5 ชิ้น 5,000 ทอง',9,2)
         self.tap(1,697,465,BUY_POLL)
@@ -360,8 +376,10 @@ class Session:
         self.settle(k,ordinal,before)
 
     def seller_progress(self,k,still_open,received):
-        # Treat a debit and one disappearing listing as independent signals.
-        # A seller can be delayed. Only re-read or refresh, never re-list.
+        # Require two complete, matching panel scans after a batch of debits.
+        # Partial updates must not count as a completed batch.
+        if not 0<=received<=len(still_open):
+            raise Halt('จำนวนที่จ่ายเกินกองที่ลงขาย')
         def state(n):
             im=self.shot(n)
             if s.empty(im): return 'empty'
@@ -370,25 +388,31 @@ class Session:
         deadline=time.monotonic()+19
         refresh=0
         attempts=0
+        candidate=None
         while True:
             rows=self.parallel(still_open,state)
             gone=[n for n,v in rows.items() if v=='empty']
             if len(gone)>received:
                 raise Halt('มีรายการหายเกินยอดซื้อ อาจมีคนซื้อแทรก ตรวจตลาดก่อนเริ่มใหม่')
             if len(gone)==received and 'unknown' not in rows.values():
-                if all(state(n)=='empty' for n in gone):
-                    self.record('seller_check',kind=k,cleared=gone,remaining=len(still_open)-len(gone))
+                if not received:
+                    return set(still_open)
+                if candidate==set(gone):
+                    self.record('seller_check',kind=k,cleared=gone,received=received,remaining=len(still_open)-len(gone))
                     return set(still_open)-set(gone)
+                candidate=set(gone)
+            else:
+                candidate=None
             if time.monotonic()>=deadline:
                 raise Halt('จำนวนรายการฝั่งขายไม่ตรงยอดที่จ่าย หยุดก่อนซื้อเพิ่ม')
-            if (received and not gone and 'unknown' not in rows.values()
+            if (len(gone)<received and 'unknown' not in rows.values()
                     and attempts<len(SELL_REFRESH_DELAYS) and time.monotonic()>=refresh):
                 def update(n):
                     im=self.shot(n)
                     if s.listed(im,k):
                         self.tap(n,445,512,0)
                         return True
-                sent=self.parallel(still_open,update)
+                sent=self.parallel(set(still_open)-set(gone),update)
                 refresh=time.monotonic()+SELL_REFRESH_DELAYS[attempts]
                 attempts+=1
                 self.record('seller_refresh',kind=k,attempt=attempts,sellers=[n for n in sent if sent[n]])
@@ -445,9 +469,10 @@ class Session:
             for i in range(1,len(group)+1):
                 started=time.monotonic()
                 self.buy_one(k,previous+i)
-                still_open=self.seller_progress(k,still_open,1)
-                self.emit(f'{s.NAMES[k]} • ซื้อคืน {i}/{len(group)} กอง • รวม {len(self.receipts)*s.SIZE} กล่อง'
+                self.emit(f'{s.NAMES[k]} • ยอดตรง {i}/{len(group)} กอง • รวม {len(self.receipts)*s.SIZE} กล่อง'
                           f' • กองนี้ {time.monotonic()-started:.1f} วินาที')
+            self.emit(f'{s.NAMES[k]} • ตรวจจอขายทั้งชุด {len(group)} กอง')
+            self.seller_progress(k,still_open,len(group))
             for n in group:
                 stock[n]-=1
                 del pending[n]

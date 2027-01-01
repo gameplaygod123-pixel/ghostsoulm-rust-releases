@@ -1,4 +1,4 @@
-"""Timed sales. Keep the seller panels available for a whole buying batch."""
+"""Timed sales. Verify each debit immediately and reconcile sellers per batch."""
 from collections import deque
 import time
 from balance import read_gold
@@ -22,6 +22,7 @@ class TimedSession(Session):
         self.stock={}
         self.next_sale=0
         self.current=None
+        self.batch_size=0
 
     def ready_stock(self,n,im):
         try:
@@ -34,11 +35,12 @@ class TimedSession(Session):
         # still being bought. Never accept another type's confirmation.
         return s.listings(im)==(k,)+self.open_rows[n]
 
-    def reconcile(self,paid=None):
-        """Only a single disappearance of the paid type can close a receipt."""
+    def reconcile(self,paid=None,received=1):
+        """Require the same set of exactly N removals in two complete scans."""
         watched=[n for n,rows in self.open_rows.items() if rows]
+        if paid is not None and not 1<=received<=sum(paid in self.open_rows[n] for n in watched):
+            raise Halt('จำนวนที่จ่ายไม่ตรงกับกองที่ลงขาย')
         if not watched:
-            if paid is not None: raise Halt('ไม่พบรายการขายที่ตรงกับยอดซื้อ')
             return
         started=time.monotonic()
         deadline=started+17
@@ -58,35 +60,36 @@ class TimedSession(Session):
                         missing.append(n)
                     else:
                         raise Halt(f'จอ {n} รายการขายเปลี่ยนโดยไม่ตรงกับยอดซื้อ • ตรวจตลาดก่อนทำต่อ')
-            if len(missing)>1:
-                raise Halt('มีรายการขายหายเกินหนึ่งกองต่อยอดซื้อ หยุดตรวจสอบ')
-            if not unknown and (paid is None or missing):
+            if len(missing)>received:
+                raise Halt('มีรายการขายหายเกินยอดซื้อของชุดนี้ หยุดตรวจสอบ')
+            if not unknown and (paid is None or len(missing)==received):
                 if paid is None: return
-                n=missing[0]
-                if candidate==n:
-                    self.open_rows[n]=rows[n]
-                    self.record('seller_check',kind=paid,cleared=[n],
+                cleared=tuple(sorted(missing))
+                if candidate==cleared:
+                    for n in cleared:
+                        self.open_rows[n]=rows[n]
+                    self.record('seller_check',kind=paid,cleared=list(cleared),received=received,
                                 remaining=sum(paid in row for row in self.open_rows.values()),
                                 refreshes=attempts,elapsed=round(time.monotonic()-started,3))
                     return
-                candidate=n
+                candidate=cleared
             else:
                 candidate=None
             now=time.monotonic()
             if now>=deadline:
                 for n in unknown or watched:
                     self.shot(n).save(self.log/f'unresolved-{n}.png')
-                raise Halt('รายการฝั่งขายไม่ตรงยอดจ่าย หยุดโดยไม่กดยืนยันใหม่')
-            # Refresh stale seller panels together only after a verified
-            # debit. One shared poll replaces sleeping inside every worker.
-            if (paid is not None and not missing and not unknown
+                raise Halt('รายการฝั่งขายไม่ตรงยอดจ่ายของชุดนี้ หยุดก่อนเริ่มชุดถัดไป')
+            # A seller may already show a completed transaction while a
+            # different screen still needs refreshing. Leave cleared rows alone.
+            if (paid is not None and len(missing)<received and not unknown
                     and attempts<len(SELL_REFRESH_DELAYS) and now>=refresh):
                 def update(n):
                     im=self.shot(n)
                     if s.sell_tab(s.frame(im)) and s.listings(im)==self.open_rows[n]:
                         self.tap(n,445,512,0)
                         return True
-                refresh_ids=[n for n in watched if paid in self.open_rows[n]]
+                refresh_ids=[n for n in watched if n not in missing and paid in self.open_rows[n]]
                 sent=self.parallel(refresh_ids,update)
                 refresh=time.monotonic()+SELL_REFRESH_DELAYS[attempts]
                 attempts+=1
@@ -140,18 +143,23 @@ class TimedSession(Session):
             self.wait(1,lambda im:buyer.matches(im,'search',k) and s.search_enabled(im),
                       'ปุ่มรายการขาย',10,2)
             self.tap(1,872,166,BUY_POLL)
+            self.reconcile()
+            if not 1<=left<=sum(k in rows for rows in self.open_rows.values()):
+                raise Halt('กองพร้อมซื้อเกินรายการขายของชุดนี้')
+            self.batch_size=left
             self.current=k
-        self.reconcile()
         started=time.monotonic()
-        self.record('buying',kind=k)
         ordinal=1+sum(kind==k for kind,_ in self.receipts)
+        self.record('buying',kind=k,ordinal=ordinal,left=left)
         self.buy_one(k,ordinal)
-        self.reconcile(paid=k)
-        self.emit(f'{s.NAMES[k]} • ตรวจยอดและรายการขายแล้ว {ordinal} กอง • รวม {len(self.receipts)*s.SIZE} กล่อง'
+        self.emit(f'{s.NAMES[k]} • ยอดตรง {self.batch_size-left+1}/{self.batch_size} กอง • รวม {len(self.receipts)*s.SIZE} กล่อง'
                   f' • กองนี้ {time.monotonic()-started:.1f} วินาที')
         if left==1:
+            self.emit(f'{s.NAMES[k]} • ตรวจจอขายทั้งชุด {self.batch_size} กอง')
+            self.reconcile(paid=k,received=self.batch_size)
             self.queue.popleft()
             self.current=None
+            self.batch_size=0
             if not any(k in row for row in self.open_rows.values()):
                 self.record('settled',kind=k)
         else:
@@ -174,9 +182,8 @@ class TimedSession(Session):
             now=time.monotonic()
             prepare_at=self.next_sale-PREPARE_LEAD if any(self.stock.values()) else float('inf')
             buy_at=self.queue[0][2] if self.queue else float('inf')
-            # The seller editor hides pending rows. Finish the current batch
-            # without interruption, but take an overdue sale before beginning
-            # the NEXT batch to overlap its 60s market delay with buying.
+            # Finish buying and verifying the whole batch before any new
+            # editor can cover the seller panels.
             if now>=buy_at and (self.current is not None or now<prepare_at):
                 if now>=prepare_at and not deferred:
                     self.emit('ซื้อชุดปัจจุบันให้ครบก่อนเตรียมขายชุดถัดไป')

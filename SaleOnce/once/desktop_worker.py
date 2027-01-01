@@ -138,7 +138,7 @@ def run(home,args,*,dry=False):
             options=dict(live=not dry,stop=stop,folder=home/'scratch/sale_history')
             if opts.scheduled:
                 session=TimedSession(devices,emit,gap=opts.gap,**options)
-                emit(f'ขายตามเวลา • เว้นอย่างน้อย {opts.gap} วินาที • ซื้อชุดที่พร้อมให้ครบ • ตรวจทุกกอง')
+                emit(f'ขายตามเวลา • เว้นอย่างน้อย {opts.gap} วินาที')
             else:
                 session=Session(devices,emit,**options)
             plan=session.scan()
@@ -148,6 +148,7 @@ def run(home,args,*,dry=False):
                 emit('ตรวจจออย่างเดียว • ไม่ส่งคำสั่งสัมผัสหรือซื้อขาย')
                 return
             if total==0: raise Halt('ไม่พบกองหีบชนิดที่รองรับ')
+            emit('ซื้อเร็ว • ตรวจยอดทุกกอง ตรวจจอขายตอนจบชุด • อาจซื้อของผู้ขายอื่นที่ตั้งราคาเท่ากัน')
             progress=Progress(home,opts.gap,plan[0],opts.scheduled)
             count=session.run(plan,on_event=progress)
             emit(f'เสร็จครบ {count} กอง รวม {count*SIZE} กล่อง • ตรวจรายการขายแล้ว')
