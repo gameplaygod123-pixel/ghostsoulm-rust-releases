@@ -1,0 +1,344 @@
+"""One batch at a time. Only a fresh, explicitly enabled session may confirm trades."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from copy import deepcopy
+from datetime import datetime
+from pathlib import Path
+import json
+import logging
+import os
+import threading
+import time
+from balance import read_gold
+import buyer
+import seller as s
+
+class Halt(RuntimeError):
+    pass
+
+class Session:
+    def __init__(self, devices, emit=print, *, live=False, stop=None, folder=None):
+        self.d = devices
+        self.emit = emit
+        self._on_event = None
+        self.live = live
+        self.stop = stop if stop is not None else threading.Event()
+        self.lock = threading.Lock()
+        self.log = (folder or Path(__file__).resolve().parent/'history') / datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+        self.log.mkdir(parents=True,exist_ok=False)
+        self.sent = set()
+        self.receipts = set()
+        self.confirmed = set()
+        self.budget = 0
+        self.start = 0
+
+    def record(self,event,**kwargs):
+        entry = dict(time=datetime.now().isoformat(timespec='milliseconds'),event=event,**kwargs)
+        with self.lock:
+            with (self.log/'events.jsonl').open('a',encoding='utf-8') as f:
+                f.write(json.dumps(entry,ensure_ascii=False)+'\n')
+                f.flush()
+                os.fsync(f.fileno())
+        # Worker threads can report progress. Never hand out live stock or
+        # seller lists, or call UI code while holding the transaction lock.
+        callback = self._on_event
+        if callback is not None:
+            try:
+                callback(deepcopy(entry))
+            except Exception:
+                logging.getLogger(__name__).exception('Progress callback failed for %s', event)
+
+    def check(self):
+        if self.stop.is_set():
+            raise Halt('หยุดตามคำสั่ง ตรวจรายการค้างก่อนเริ่มใหม่')
+
+    def pause(self,seconds):
+        if self.stop.wait(max(0,seconds)):
+            self.check()
+
+    def shot(self,n):
+        self.check()
+        return self.d[n].capture()
+
+    def tap(self,n,x,y,delay=.23):
+        self.check()
+        self.d[n].tap(x,y)
+        self.pause(delay)
+
+    def wait(self,n,predicate,description,timeout=12,stable=1):
+        deadline=time.monotonic()+timeout
+        matches=0
+        while True:
+            im=self.shot(n)
+            matches=matches+1 if predicate(im) else 0
+            if matches>=stable:
+                return im
+            if time.monotonic()>=deadline:
+                im.save(self.log/f'check-{n}-{time.time_ns()}.png')
+                raise Halt(f'จอ {n} รอ{description}เกิน {timeout} วินาที')
+            self.pause(.23)
+
+    def parallel(self,ids,fn):
+        ids=sorted(ids)
+        if not ids:
+            return {}
+        first_error=[]
+        def guarded(n):
+            try:
+                self.check()
+                return fn(n)
+            except Exception as exc:
+                with self.lock:
+                    if not first_error:
+                        first_error.append(exc)
+                    self.stop.set()
+                raise
+        with ThreadPoolExecutor(max_workers=min(4,len(ids))) as pool:
+            pending={pool.submit(guarded,n):n for n in ids}
+            result={}
+            for job in as_completed(pending):
+                if job.exception() is not None:
+                    for other in pending:
+                        other.cancel()
+                    raise first_error[0]
+                result[pending[job]]=job.result()
+        return {n:result[n] for n in ids}
+
+    def scan(self):
+        if set(self.d)!=set(range(1,11)) or len({d.index for d in self.d.values()})!=10:
+            raise Halt('ต้องเปิด ghost m-1 ถึง ghost m-10 ให้ครบและไม่ซ้ำ')
+        def stock(n):
+            try:
+                return s.inventory(self.shot(n))
+            except ValueError as e:
+                raise Halt(f'จอ {n} {e}') from e
+        im = self.shot(1)
+        if not s.buy_tab(im):
+            raise Halt('ให้จอ 1 เปิดแท็บซื้อในตลาด')
+        gold=read_gold(im)
+        if gold is None:
+            raise Halt('อ่านยอดทองจอ 1 ไม่ชัด')
+        counts=self.parallel(range(2,11),stock)
+        limit=sum(counts.values())*s.COST
+        if read_gold(self.shot(1))!=gold:
+            raise Halt('ยอดทองจอซื้อยังไม่นิ่ง')
+        if limit>gold:
+            raise Halt(f'จอ 1 มี {gold:,} ทอง ต้องใช้ {limit:,} ทอง')
+        self.record('scan',stock=counts,balance=gold,budget=limit)
+        return counts,gold
+
+    def prepare(self,n):
+        if s.inventory(self.shot(n))<1:
+            raise Halt(f'จอ {n} ไม่พบหีบที่ช่องแรก')
+        self.tap(n,587,135,.42)
+        self.wait(n,s.editor,'หน้าใส่ราคา',8,2)
+        for x,y in ((730,146),(712,468),(730,185),(804,408),(465,408),(655,468),(655,468),(655,468)):
+            if not s.editor(self.shot(n)):
+                raise Halt(f'จอ {n} หน้าใส่ราคาเปลี่ยน')
+            self.tap(n,x,y,.16)
+        self.wait(n,s.editor,'แป้นตัวเลข')
+        self.tap(n,804,468,.4)  # Only opens the review dialog.
+        im=self.wait(n,lambda a:s.preview(a) is not None,'ตรวจชนิด จำนวน 5 ยอด 5,000 และราคาต่อชิ้น 1,000',10,2)
+        k=s.preview(im)
+        if (k,n) in self.sent:
+            raise Halt(f'พบกองซ้ำจอ {n} ชนิด {s.NAMES[k]}')
+        im.save(self.log/f'preview-{k}-{n}.png')
+        return k
+
+    def dismiss_preview(self,n):
+        im=self.shot(n)
+        if s.preview(im) is not None:
+            self.tap(n,410,450,.6)  # grey cancel on a verified, unsubmitted preview
+            im=self.shot(n)
+        if s.editor(im):
+            self.tap(n,867,41,.6)
+        self.wait(n,s.empty,'กลับหน้าแท็บขาย',6)
+
+    def search(self,k):
+        self.wait(1,s.buy_tab,'แท็บซื้อ')
+        self.tap(1,675,75,.55)
+        self.check()
+        self.d[1].text(s.NAMES[k])
+        self.pause(.52)
+        self.wait(1,s.buy_tab,'ช่องค้นหา')
+        self.tap(1,867,75,.75)
+        return self.wait(1,lambda im:buyer.matches(im,'search',k),'ผลค้นหา '+s.NAMES[k],12,2)
+
+    def once(self,n,key,expected):
+        if not self.live:
+            raise Halt('โหมดตรวจไม่ส่งคำสั่งซื้อหรือขาย')
+        self.check()
+        if not expected(self.shot(n)):
+            raise Halt(f'จอ {n} หน้าต่างยืนยันเปลี่ยนไป')
+        with self.lock:
+            self.check()
+            if key in self.sent:
+                raise Halt('กันการกดยืนยันซ้ำ')
+            self.sent.add(key)
+        self.record('intent',key=key,screen=n)
+        self.tap(n,545,450,.35)
+
+    def list_one(self,n,k):
+        self.once(n,(k,n),lambda im:s.preview(im)==k)
+        # A slow post-confirm frame is not evidence that a tap failed.
+        im=self.wait(n,lambda a:s.listed(a,k),'รายการหลังลงขาย',30,2)
+        im.save(self.log/f'listed-{k}-{n}.png')
+        with self.lock:
+            self.confirmed.add((k,n))
+        self.record('listed',screen=n,kind=k)
+
+    def wait_offer(self,k,balance):
+        deadline=time.monotonic()+35
+        refresh=time.monotonic()+1.8
+        while time.monotonic()<deadline:
+            im=self.shot(1)
+            amount=read_gold(im)
+            if amount is not None and amount!=balance:
+                raise Halt('ยอดทองเปลี่ยนระหว่างเลือกรายการ ห้ามซื้อเพิ่ม')
+            if amount==balance and buyer.matches(im,'listing',k):
+                return
+            if time.monotonic()>=refresh and s.listing_open(im):
+                self.tap(1,870,512,.7)
+                refresh=time.monotonic()+3
+            self.pause(.25)
+        raise Halt('ไม่พบแถวแรกที่ชนิด จำนวน และราคาตรงกัน หยุดก่อนซื้อ')
+
+    def settle(self,k,ordinal,before):
+        deadline=time.monotonic()+25
+        dismiss=0
+        again=0
+        good=0
+        after=before-s.COST
+        while time.monotonic()<deadline:
+            im=self.shot(1)
+            now=time.monotonic()
+            if s.reward(im) and dismiss<3 and now>=again:
+                self.tap(1,500,166,.5)
+                dismiss+=1
+                again=time.monotonic()+1.6
+                good=0
+                continue
+            current=read_gold(im) if s.listing_open(im) else None
+            if current is not None and current not in (before,after):
+                raise Halt('ยอดทองหลังยืนยันไม่ตรงกับราคา หยุดตรวจสอบโดยไม่ซื้อซ้ำ')
+            good=good+1 if current==after else 0
+            if good>=2:
+                key=(k,ordinal)
+                if key in self.receipts:
+                    raise Halt('ผลยืนยันซ้ำ')
+                self.receipts.add(key)
+                self.record('paid',kind=k,ordinal=ordinal,before=before,after=after)
+                im.save(self.log/f'paid-{k}-{ordinal}.png')
+                return
+            self.pause(.27)
+        raise Halt('ยังตรวจยอดหลังซื้อไม่ได้ หยุดโดยไม่กดยืนยันซ้ำ')
+
+    def buy_one(self,k,ordinal):
+        if len(self.receipts)>=len(self.confirmed) or (len(self.receipts)+1)*s.COST>self.budget:
+            raise Halt('ถึงจำนวนที่ลงขายหรืองบที่อนุมัติแล้ว')
+        if (ordinal!=1+sum(t==k for t,i in self.receipts) or
+            ordinal>sum(t==k for t,n in self.confirmed)):
+            raise Halt('จำนวนซื้อเกินรายการที่ลงขายจริง')
+        before=self.start-len(self.receipts)*s.COST
+        self.wait_offer(k,before)
+        self.tap(1,500,166,.38)
+        self.wait(1,lambda im:buyer.matches(im,'purchase',k),'รายละเอียดซื้อ 5 ชิ้น 5,000 ทอง',9,2)
+        self.tap(1,697,465,.39)
+        self.wait(1,lambda im:buyer.matches(im,'confirm',k),'ป๊อปอัปซื้อ',9,2)
+        self.once(1,('buy',k,ordinal),lambda im:buyer.matches(im,'confirm',k))
+        self.settle(k,ordinal,before)
+
+    def seller_progress(self,k,still_open,received):
+        # Treat a debit and one disappearing listing as independent signals.
+        # A seller can be delayed. Only re-read or refresh, never re-list.
+        def state(n):
+            im=self.shot(n)
+            if s.empty(im): return 'empty'
+            if s.listed(im,k): return 'listed'
+            return 'unknown'
+        deadline=time.monotonic()+19
+        refresh=time.monotonic()+.6
+        while True:
+            rows=self.parallel(still_open,state)
+            gone=[n for n,v in rows.items() if v=='empty']
+            if len(gone)>received:
+                raise Halt('มีรายการหายเกินยอดซื้อ อาจมีคนซื้อแทรก ตรวจตลาดก่อนเริ่มใหม่')
+            if len(gone)==received and 'unknown' not in rows.values():
+                if all(state(n)=='empty' for n in gone):
+                    self.record('seller_check',kind=k,cleared=gone,remaining=len(still_open)-len(gone))
+                    return set(still_open)-set(gone)
+            if time.monotonic()>=deadline:
+                raise Halt('จำนวนรายการฝั่งขายไม่ตรงยอดที่จ่าย หยุดก่อนซื้อเพิ่ม')
+            if time.monotonic()>=refresh:
+                def update(n):
+                    im=self.shot(n)
+                    if s.sell_tab(s.frame(im)) and not s.empty(im):
+                        self.tap(n,445,512,.48)
+                self.parallel(still_open,update)
+                refresh=time.monotonic()+3.5
+            self.pause(.28)
+
+    def run(self,approved,*,on_event=None):
+        """Report durable events to a thread-safe observer for this run only."""
+        if on_event is not None and not callable(on_event):
+            raise TypeError('on_event must be callable')
+        self._on_event = on_event
+        try:
+            return self._run(approved)
+        finally:
+            self._on_event = None
+
+    def _run(self,approved):
+        if not self.live:
+            raise Halt('ยังไม่ได้ยืนยันเริ่มงาน')
+        stock,self.start=self.scan()
+        if (stock,self.start)!=approved:
+            raise Halt('ยอดหรือจำนวนกองเปลี่ยน กรุณาตรวจใหม่')
+        self.budget=sum(stock.values())*s.COST
+        if self.sent or self.receipts or self.budget<=0:
+            raise Halt('ไม่พบกองใหม่สำหรับรอบนี้')
+        pending={}
+        while any(stock.values()):
+            todo=[n for n,c in stock.items() if c and n not in pending]
+            self.emit('กำลังตรวจหีบและราคาก่อนลงขาย')
+            pending.update(self.parallel(todo,self.prepare))
+            k=min(pending.values())
+            group=sorted(n for n,t in pending.items() if t==k)
+            self.record('preparing',kind=k,sellers=group)
+            self.emit(f'{s.NAMES[k]} • เตรียม {len(group)} กอง • จอ '+', '.join(map(str,group)))
+            self.search(k)
+            if read_gold(self.shot(1))!=self.start-len(self.receipts)*s.COST:
+                raise Halt('ยอดทองจอ 1 เปลี่ยนก่อนลงขาย')
+            for n in group:
+                if s.preview(self.shot(n))!=k:
+                    raise Halt(f'จอ {n} ป๊อปอัปเปลี่ยนก่อนเริ่มชุด')
+            self.parallel(group,lambda n:self.list_one(n,k))
+            confirmed_at=time.time()
+            wait_seconds=60
+            self.record('waiting',kind=k,sellers=group,confirmed_at_epoch=confirmed_at,
+                        expected_visible_at_epoch=confirmed_at+wait_seconds)
+            self.emit(f'ตรวจรายการลงขายครบ {len(group)} จอ • {len(group)*s.SIZE} กล่อง')
+            for remaining in range(wait_seconds,0,-1):
+                if remaining%10==0:
+                    self.emit(f'{s.NAMES[k]} • รอของขึ้นตลาด {remaining} วินาที')
+                self.pause(1)
+            # Search afresh to avoid using a stale quantity or an inactive button.
+            self.search(k)
+            self.wait(1,lambda im:buyer.matches(im,'search',k) and s.search_enabled(im),'ปุ่มรายการขาย',10)
+            self.tap(1,872,166,.65)
+            still_open=self.seller_progress(k,set(group),0)
+            previous=sum(t==k for t,i in self.receipts)
+            self.record('buying',kind=k,sellers=group)
+            for i in range(1,len(group)+1):
+                self.buy_one(k,previous+i)
+                still_open=self.seller_progress(k,still_open,1)
+                self.emit(f'{s.NAMES[k]} • ซื้อคืน {i}/{len(group)} กอง • รวม {len(self.receipts)*5} กล่อง')
+            for n in group:
+                stock[n]-=1
+                del pending[n]
+            self.record('settled',kind=k,sellers=group)
+            self.emit(f'{s.NAMES[k]} • ตรวจกองขายค้างแล้ว 0 รายการ')
+        if len(self.receipts)*s.COST!=self.budget or len(self.receipts)!=len(self.confirmed):
+            raise Halt('ยอดสุดท้ายไม่ตรง')
+        self.record('done',count=len(self.receipts),spent=self.budget)
+        return len(self.receipts)
+

@@ -1,0 +1,15 @@
+**/__pycache__/
+*.py[cod]
+*.log
+*.jsonl
+accounts*.txt
+**/scratch/
+**/history/
+**/preflight/
+SaleOnce/python/
+SaleOnce/bundle/target/
+SaleOnce/bundle/payload.zip
+SaleOnce/build-runtime.*.zip
+SaleOnce/dist/
+SaleOnce/qa/
+SaleOnce/release/

@@ -1,0 +1,162 @@
+"""Adapter for the original desktop's --worker trade command and trade_state.json."""
+from pathlib import Path
+import argparse, contextlib, os, signal, sys, json, re, threading, time, msvcrt, ctypes
+from devices import discover
+from seller import NAMES, SIZE, COST
+from flow import Session, Halt
+
+class Progress:
+    def __init__(self,home,gap,stock):
+        self.folder=Path(home)/'scratch/gem_box_flow'
+        self.folder.mkdir(parents=True,exist_ok=True)
+        self.path=self.folder/'trade_state.json'
+        self.lock=threading.Lock()
+        self.rows={}
+        self.planned=sum(stock.values())
+        for k,title in {1:'[Artisan] หีบอัญมณีเครื่องประดับ',**NAMES}.items():
+            self.rows[k]=dict(item_type=k,item_name=title,status='skipped' if k==1 else 'pending',
+                scheduled_confirm_at_epoch=None,confirmed_at_epoch=None,expected_visible_at_epoch=None,
+                expected_listing_count=0,quantity=0,purchased_listing_count=0)
+        self.active=2
+        self.gap=gap
+        self.status='scanning_inventory'
+        self.write()
+    def write(self):
+        row=self.rows[self.active]
+        data=dict(row,status=self.status,flow_mode='full',market_delay_seconds=60,
+                  fast_sell_gap_seconds=self.gap,fast_schedule=list(self.rows.values()))
+        tmp=self.path.with_suffix(f'.{os.getpid()}.tmp')
+        tmp.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
+        for i in range(6):
+            try:
+                os.replace(tmp,self.path)
+                break
+            except PermissionError:
+                if i==5: raise
+                time.sleep(.04)
+        # The desktop receives live table updates on stdout. JSON is the snapshot.
+        def counts(r):
+            return r['quantity'],r['purchased_listing_count'],r['expected_listing_count']
+        print('TRADE_STATUS',self.status,self.active,*counts(row),
+              row['expected_visible_at_epoch'] or 0,sep='\t',flush=True)
+        for r in self.rows.values():
+            print('TRADE_ROW',r['item_type'],r['status'],r['scheduled_confirm_at_epoch'] or 0,
+                  r['expected_visible_at_epoch'] or 0,*counts(r),sep='\t',flush=True)
+    def __call__(self,event):
+        with self.lock:
+            kind=event.get('kind',self.active)
+            row=self.rows[kind]
+            tag=event['event']
+            if tag=='preparing':
+                self.active=kind
+                self.status='scanning_inventory'
+                row['status']='preparing'
+            elif tag=='listed':
+                row['expected_listing_count']+=1
+                row['quantity']+=SIZE
+            elif tag=='waiting':
+                self.status='waiting_for_market'
+                row.update(status='waiting_market',confirmed_at_epoch=event['confirmed_at_epoch'],
+                    scheduled_confirm_at_epoch=event['confirmed_at_epoch'],
+                    expected_visible_at_epoch=event['expected_visible_at_epoch'])
+            elif tag=='buying':
+                row['status']=self.status='buying'
+            elif tag=='paid':
+                row['purchased_listing_count']=event['ordinal']
+            elif tag=='settled':
+                row['status']='purchased'
+                self.status='purchased'
+            elif tag=='done':
+                self.status='completed'
+                for entry in self.rows.values():
+                    if entry['status']=='pending':entry['status']='skipped'
+            elif tag=='error':
+                self.status='error'
+                if row['status']!='purchased':row['status']='error'
+            else:return
+            self.write()
+
+def parse(home,args):
+    p=argparse.ArgumentParser(allow_abbrev=False)
+    p.add_argument('--worker',choices=['trade'],required=True)
+    p.add_argument('--gap',type=int,required=True)
+    p.add_argument('--serial',action='append',required=True)
+    p.add_argument('--stop-file',type=Path,required=True)
+    a=p.parse_args(args)
+    stopfile=a.stop_file.resolve()
+    if stopfile.parent!=(home/'scratch').resolve() or not re.fullmatch('trade_stop_[0-9]+_[0-9]+[.]flag',stopfile.name):
+        raise Halt('ไม่พบไฟล์ควบคุมหยุดงานของหน้าหลัก')
+    if not 1<=a.gap<=300: raise Halt('ช่วงเวลาอยู่นอกขอบเขต')
+    return a
+
+def validate(devices,serials):
+    if sorted(devices)!=list(range(1,11)):
+        raise Halt('ต้องเปิด ghost m-1 ถึง ghost m-10 ครบ')
+    expected=[f'index:{devices[n].index}' for n in range(1,11)]
+    if serials!=expected or len(set(serials))!=10:
+        raise Halt('โหมดรอบเดียวต้องเลือกครบ 10 จอ เรียง ghost m-1 ถึง ghost m-10 เท่านั้น')
+
+@contextlib.contextmanager
+def exclusive(home):
+    with (home/'scratch/sale-once.lock').open('a+b') as f:
+        f.seek(0)
+        try:msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
+        except OSError as ex:raise Halt('มีงานขายกำลังทำอยู่') from ex
+        try:yield
+        finally:
+            f.seek(0)
+            msvcrt.locking(f.fileno(),msvcrt.LK_UNLCK,1)
+
+def monitor(flag,stop):
+    while not stop.wait(.12):
+        if flag.exists():
+            stop.set()
+            return
+
+def emit(msg):
+    print('[ขายกล่องมะณี] '+str(msg),flush=True)
+
+def run(home,args,*,dry=False):
+    opts=parse(home,args)
+    if opts.stop_file.exists(): raise Halt('หยุดงานแล้ว')
+    if Path(__file__).resolve().parents[2]!=home.resolve():
+        raise Halt('ตำแหน่งโฟลเดอร์โปรแกรมไม่ถูกต้อง')
+    stop=threading.Event()
+    progress=None
+    session=None
+    devices={}
+    with exclusive(home):
+        watcher=threading.Thread(target=monitor,args=(opts.stop_file,stop),daemon=True)
+        watcher.start()
+        try:
+            devices=discover()
+            validate(devices,opts.serial)
+            session=Session(devices,emit,live=not dry,stop=stop,folder=home/'scratch/sale_history')
+            plan=session.scan()
+            total=sum(plan[0].values())
+            emit(f'จอ 1 ซื้อคืน • จอ 2–10 ขาย • {total} กอง • {total*SIZE} กล่อง • วงเงิน {total*COST:,} ทอง')
+            if dry:
+                emit('ตรวจจออย่างเดียว • ไม่ส่งคำสั่งสัมผัสหรือซื้อขาย')
+                return
+            if total==0: raise Halt('ไม่พบกองหีบชนิดที่รองรับ')
+            progress=Progress(home,opts.gap,plan[0])
+            count=session.run(plan,on_event=progress)
+            emit(f'เสร็จครบ {count} กอง รวม {count*SIZE} กล่อง • ตรวจรายการขายแล้ว')
+        except Exception as e:
+            if progress:progress({'event':'error'})
+            if session:
+                session.record('stopped',reason=str(e))
+                emit(f'ยืนยันขายแล้ว {len(session.confirmed)} กอง ตรวจยอดซื้อแล้ว {len(session.receipts)} กอง')
+                if session.sent:emit('ตรวจรายการค้างและยอดทองก่อนเริ่มใหม่ ระบบไม่กดยืนยันซ้ำหรือยกเลิกของในตลาดเอง')
+            raise
+        finally:
+            stop.set()
+            watcher.join(1)
+            for device in devices.values(): device.close()
+
+if __name__=='__main__':
+    try:run(Path.cwd(),sys.argv[1:])
+    except Exception as exc:
+        emit('หยุด • '+str(exc))
+        sys.exit(1)
+

@@ -1,0 +1,17 @@
+[package]
+name = "ghost-bundle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+zip = { version = "=2.6.1", default-features = false, features = ["deflate"] }
+sha2 = "=0.10.9"
+
+[build-dependencies]
+sha2 = "=0.10.9"
+
+[profile.release]
+opt-level = "s"
+strip = "symbols"
+

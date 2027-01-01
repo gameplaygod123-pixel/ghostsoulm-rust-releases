@@ -1,0 +1,132 @@
+"""Image checks for one 5-box listing on the Thai 960x540 market."""
+from pathlib import Path
+from functools import lru_cache
+import numpy as np
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / 'seller-data'
+NAMES = {2:'หีบอัญมณีเครื่องประดับ', 3:'หีบอัญมณีเกราะ', 4:'หีบอัญมณีอาวุธ'}
+PRICE, SIZE = 1000, 5
+COST = PRICE * SIZE
+
+def frame(image):
+    if image.size == (1920,1080):
+        image = image.resize((960,540),Image.Resampling.BILINEAR)
+    if image.size != (960,540):
+        raise ValueError('รองรับจอ 960×540 เท่านั้น')
+    return np.asarray(image.convert('RGB')).astype('float32')
+
+def crop(a, r):
+    x,y,u,v = r
+    return a[y:v,x:u]
+
+@lru_cache(maxsize=16)
+def ref(key):
+    with Image.open(DATA/f'{key}.png') as im:
+        return frame(im)
+
+def corr(a,b):
+    u = a - a.mean()
+    v = b - b.mean()
+    return float((u*v).sum() / max(1, (float((u*u).sum())*float((v*v).sum()))**0.5))
+
+def same(a,b,rect,threshold=.93,delta=18):
+    src,dst = crop(a,rect),crop(b,rect)
+    return abs(float(src.mean()-dst.mean())) <= delta and corr(src,dst) >= threshold
+
+def sell_tab(a):
+    return same(a,ref('empty'),(192,61,351,92)) and same(a,ref('empty'),(687,63,744,90),.9)
+
+def empty(image):
+    a = frame(image)
+    return (sell_tab(a) and same(a,ref('empty'),(133,502,180,526),.94)
+            and np.abs(a[141:454,25:523] - ref('empty')[141:454,25:523]).mean() < 3)
+
+def inventory(image):
+    if not empty(image):
+        raise ValueError('ต้องอยู่แท็บขายที่ว่าง 0/20 และเลือกหมวดกล่อง')
+    a = frame(image)
+    n = 0
+    for col in range(4):
+        offset=81*col
+        rect=(570,117,605,151)
+        icon = crop(a,(570+offset,117,605+offset,151))
+        sample = crop(ref('empty'),rect)
+        if corr(icon,sample) < .86:
+            break
+        if col == 3:
+            raise ValueError('พบเกินสามกอง กรุณาแยกหีบ Artisan ออกก่อน')
+        count = crop(a,(606+offset,151,621+offset,169))
+        if corr(count,crop(ref('empty'),(606,151,621,169))) < .90:
+            raise ValueError('มีหีบที่ไม่ใช่กองละ 5 ชิ้น')
+        n += 1
+    return n
+
+def editor(image):
+    a = frame(image)
+    b = ref('sell2')
+    # The captured reference for these controls is dimmed behind the dialog.
+    # Compare shape and require the undimmed brightness before keypad entry.
+    return (a[147:340,103:254].mean() > 178 and a[382:434,751:853,0].mean() > 145
+            and a[34:48,853:879,0].mean() > 152
+            and corr(a[27:54,851:882],b[27:54,851:882]) > .86
+            and corr(a[48:92,112:155],b[48:92,112:155]) > .86
+            and corr(a[459:485,701:739],b[459:485,701:739]) > .75)
+
+def preview(image):
+    """Return the actual kind only when title, buttons, icon and all numbers agree."""
+    if image.size == (960,540):
+        image=image.resize((1920,1080),Image.Resampling.BILINEAR)
+    a = frame(image)
+    b = ref('sell2')
+    if not all(same(a,b,r,.92) for r in (
+            (415,60,548,88),(354,110,412,167),(355,435,600,463),
+            (340,186,455,237),(342,269,468,342))):
+        return None
+    for rect in ((590,188,620,209),(578,214,620,236),(578,271,620,293)):
+        obs,expected = crop(a,rect),crop(b,rect)
+        # Check the worst five-pixel-wide patch, as well as the whole field.
+        # A single wrong digit must not be hidden by the surrounding whitespace.
+        diff = np.abs(obs-expected).mean(2)
+        if corr(obs,expected)<.946 or np.max(diff)>46 or np.max(diff.mean(0))>9:
+            return None
+    matches = [k for k in NAMES if same(a,ref('sell'+str(k)),(424,123,605,156),.945,8)]
+    return matches[0] if len(matches)==1 else None
+
+def listed(image,kind):
+    if type(kind) is not int or kind not in NAMES:
+        return False
+    a = frame(image)
+    b = ref('listed'+str(kind))
+    # Only compare the first listing. Ignore the transient success toast.
+    # เกราะ and อาวุธ share the same long prefix and 0.927 correlation.
+    # Check the distinguishing suffix separately from the complete name.
+    return (sell_tab(a) and same(a,b,(27,154,74,196),.88)
+            and same(a,b,(84,152,225,175),.945,12)
+            and same(a,b,(157,152,225,175),.90,12)
+            and same(a,b,(286,164,350,191),.91)
+            and same(a,b,(411,163,509,189),.9)
+            and same(a,ref('listed2'),(134,500,184,527),.9))
+
+def buy_tab(image):
+    a=frame(image)
+    return (same(a,ref('buy'),(39,63,166,92),.94)
+            and same(a,ref('buy'),(824,58,912,88),.89))
+
+def listing_open(image):
+    a=frame(image)
+    return buy_tab(image) and same(a,ref('list'),(173,497,306,526),.90)
+
+def search_enabled(image):
+    a=frame(image)
+    return bool((a[151:179,817:925,1] - a[151:179,817:925,0]).mean()>43)
+
+def reward(image):
+    # A darkened list with the gold "received item" banner. The dismiss tap
+    # is outside the confirmation buttons. Never tap a bright purchase dialog.
+    a = frame(image)
+    r,g,b = np.moveaxis(a[180:232,363:598],2,0)
+    gold=(r>187)&(g>122)&(b<128)&(r-b>95)
+    return (a[120:175,349:606].mean() < 135 and a[271:366,360:600].mean() < 140
+            and int(gold.sum())>110 and gold[:,:85].sum()>15 and gold[:,145:].sum()>15)
