@@ -1,4 +1,4 @@
-"""Offline replay of buyer settlement after the single confirmation tap."""
+"""Offline replay of the receive-item popup following a single purchase."""
 from contextlib import ExitStack
 from pathlib import Path
 import sys
@@ -12,20 +12,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from flow import Halt, Session
 
 
-BEFORE, AFTER = 140778, 135778
 INTENT = ("buy", 2, 3)
-CLOSED, REWARD = object(), object()
+DISMISS = (1, 480, 514)
+# The game can return a matching row underneath its loading overlay before
+# showing the receipt. The last purchase can also leave an empty table.
+ROW, LOADING, EMPTY, REWARD, CLOSED, AMBIGUOUS = range(6)
 
 
 class ClockSession(Session):
     def __init__(self, folder):
         super().__init__({}, lambda line: None, folder=folder)
-        # once() has already sent the confirmation and waited 350 ms.
         self.sent.add(INTENT)
-        self.elapsed = .35
+        self.elapsed = 0
         self.frames = []
         self.reads = []
         self.taps = []
+        self.tap_times = []
         self.events = []
         self._on_event = self.events.append
 
@@ -39,21 +41,17 @@ class ClockSession(Session):
         self.check()
         if screen != 1:
             raise AssertionError("unexpected capture outside buyer screen")
-        # First complete frame 730 ms after the original confirmation.
-        self.elapsed = max(.73, self.elapsed)
         frame = Image.new("RGB", (8, 8))
         frame.info["observation"] = self.frames[0]
+        self.reads.append(self.frames[0])
         if len(self.frames) > 1:
             self.frames.pop(0)
         return frame
 
-    def read_gold(self, frame):
-        amount = frame.info["observation"]
-        self.reads.append((self.elapsed, amount))
-        return amount
-
     def tap(self, screen, x, y, delay=.23):
+        self.check()
         self.taps.append((screen, x, y))
+        self.tap_times.append(self.elapsed)
         self.pause(delay)
 
 
@@ -65,75 +63,105 @@ class SettlementTests(unittest.TestCase):
         stack.enter_context(patch.object(bot, "once", side_effect=AssertionError(
             "settle must not request a second confirmation")))
         stack.enter_context(patch("time.monotonic", side_effect=lambda: bot.elapsed))
-        stack.enter_context(patch("flow.read_gold", side_effect=bot.read_gold))
         stack.enter_context(patch("seller.reward", side_effect=lambda im:
-                                  im.info["observation"] is REWARD))
+                                  im.info["observation"] in (REWARD, AMBIGUOUS)))
         stack.enter_context(patch("seller.listing_open", side_effect=lambda im:
-                                  im.info["observation"] not in (REWARD, CLOSED)))
+                                  im.info["observation"] in (ROW, LOADING, EMPTY, AMBIGUOUS)))
+        stack.enter_context(patch("seller.loading", side_effect=lambda im:
+                                  im.info["observation"] == LOADING))
+        stack.enter_context(patch("buyer.matches", side_effect=lambda im, stage, kind:
+                                  im.info["observation"] in (ROW, LOADING) and
+                                  stage == "listing" and kind == 2))
 
     def replay(self, *observations):
         self.bot.frames = list(observations)
-        self.bot.settle(2, 3, BEFORE)
+        self.bot.settle(2, 3)
 
-    def assert_paid_once(self):
+    def assert_paid_once(self, next_row=True):
         b = self.bot
         self.assertEqual(b.sent, {INTENT})
         self.assertEqual(b.receipts, {(2, 3)})
         paid = [e for e in b.events if e["event"] == "paid"]
         self.assertEqual(len(paid), 1)
-        self.assertEqual(tuple(paid[0][k] for k in ("kind", "ordinal", "before", "after")),
-                         (2, 3, BEFORE, AFTER))
-        self.assertEqual([amount for _, amount in b.reads[-2:]], [AFTER, AFTER])
-        self.assertNotIn((1, 545, 450), b.taps)
+        self.assertEqual(tuple(paid[0][k] for k in ("kind", "ordinal", "reward_taps", "next_row")),
+                         (2, 3, 1, next_row))
+        self.assertEqual((paid[0]["proof"], paid[0]["price"]), ("item_received", 5000))
+        self.assertNotIn("before", paid[0])
+        self.assertNotIn("after", paid[0])
+        self.assertEqual(b.taps, [DISMISS])
+        if next_row:
+            self.assertEqual(b._paid_row, (2, b.elapsed))
+        else:
+            self.assertIsNone(b._paid_row)
 
-    def assert_unpaid(self):
+    def assert_unpaid(self, dismissals=0):
         b = self.bot
         self.assertEqual(b.sent, {INTENT})
         self.assertFalse(b.receipts)
         self.assertFalse([e for e in b.events if e["event"] in ("paid", "intent")])
         self.assertFalse(list(b.log.glob("paid-*.png")))
-        self.assertFalse(b.taps)
+        self.assertEqual(b.taps, [DISMISS] * dismissals)
+        self.assertIsNone(b._paid_row)
 
-    def test_transient_wrong_balance_at_730ms_then_exact_debit(self):
-        self.replay(130778, AFTER, AFTER)
-        self.assertEqual(self.bot.reads[0], (.73, 130778))
-        self.assert_paid_once()
-        self.assertFalse(self.bot.taps)
-
-    def test_interrupted_debit_needs_two_new_matching_reads(self):
-        self.replay(BEFORE, AFTER, 135773, AFTER, AFTER)
-        self.assertEqual([a for _, a in self.bot.reads[:5]],
-                         [BEFORE, AFTER, 135773, AFTER, AFTER])
-        self.assert_paid_once()
-        self.assertFalse(self.bot.taps)
-
-    def test_delayed_reward_and_unreadable_frames(self):
-        self.replay(CLOSED, None, BEFORE, REWARD, REWARD, None, AFTER, None, AFTER, AFTER)
-        self.assertEqual(self.bot.taps, [(1, 500, 166)])
+    def test_loading_and_matching_rows_before_reward_do_not_settle(self):
+        frames = (LOADING, LOADING, ROW, ROW, REWARD, REWARD, ROW, ROW)
+        self.replay(*frames)
+        self.assertEqual(self.bot.reads, list(frames))
         self.assert_paid_once()
 
-    def test_stable_wrong_balance_is_not_a_receipt(self):
+    def test_last_purchase_can_return_to_an_empty_table(self):
+        self.replay(REWARD, EMPTY, EMPTY)
+        self.assert_paid_once(next_row=False)
+
+    def test_interrupted_return_needs_two_new_ready_frames(self):
+        frames = (CLOSED, REWARD, ROW, CLOSED, ROW, LOADING, LOADING, ROW, ROW)
+        self.replay(*frames)
+        self.assertEqual(self.bot.reads, list(frames))
+        self.assert_paid_once()
+
+    def test_matching_rows_alone_are_not_a_receipt(self):
         with self.assertRaises(Halt):
-            self.replay(BEFORE, 130778, 130778)
+            self.replay(ROW)
         self.assert_unpaid()
 
-    def test_unchanged_balance_times_out_without_retry(self):
+    def test_visible_table_cannot_be_dismissed_as_a_reward(self):
         with self.assertRaises(Halt):
-            self.replay(BEFORE)
-        self.assertGreaterEqual(self.bot.elapsed, 25)
+            self.replay(AMBIGUOUS, ROW)
         self.assert_unpaid()
 
-    def test_isolated_exact_read_then_unreadable_is_not_a_receipt(self):
+    def test_stuck_popup_dismissals_are_limited_and_spaced(self):
         with self.assertRaises(Halt):
-            self.replay(BEFORE, AFTER, None)
-        self.assert_unpaid()
+            self.replay(REWARD)
+        self.assert_unpaid(dismissals=4)
+        times = self.bot.tap_times
+        self.assertTrue(all(b - a >= .4 for a, b in zip(times, times[1:])))
+
+    def test_isolated_ready_frame_after_reward_cannot_settle(self):
+        with self.assertRaises(Halt):
+            self.replay(REWARD, ROW, CLOSED)
+        self.assert_unpaid(dismissals=1)
+
+    def test_stop_during_settlement_never_resends(self):
+        b = self.bot
+        b.frames = [REWARD, ROW, ROW]
+        original = b.pause
+        def stop_after_dismissal(seconds):
+            if b.taps:
+                b.stop.set()
+            original(seconds)
+        with patch.object(b, "pause", side_effect=stop_after_dismissal), self.assertRaises(Halt):
+            b.settle(2, 3)
+        self.assert_unpaid(dismissals=1)
 
     def test_duplicate_settlement_never_reconfirms_or_records_twice(self):
-        self.replay(AFTER, AFTER)
-        with self.assertRaises(Halt):
-            self.replay(AFTER, AFTER)
+        self.replay(REWARD, ROW, ROW)
         self.assert_paid_once()
-        self.assertFalse(self.bot.taps)
+        b = self.bot
+        previous = (list(b.events), list(b.reads), list(b.taps))
+        with self.assertRaises(Halt):
+            self.replay(REWARD, ROW, ROW)
+        self.assertEqual((b.events, b.reads, b.taps), previous)
+        self.assertEqual(b.receipts, {(2, 3)})
 
 
 if __name__ == "__main__":

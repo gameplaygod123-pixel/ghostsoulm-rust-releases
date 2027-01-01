@@ -1,7 +1,6 @@
-"""Timed sales. Verify each debit immediately and reconcile sellers per batch."""
+"""Timed sales. Verify each reward and reconcile sellers per batch."""
 from collections import deque
 import time
-from balance import read_gold
 from flow import Session, Halt, BUY_POLL, SELL_POLL, SELL_REFRESH_DELAYS
 import seller as s
 import buyer
@@ -97,18 +96,13 @@ class TimedSession(Session):
                             sellers=[n for n in sent if sent[n]],elapsed=round(time.monotonic()-started,3))
             self.pause(SELL_POLL if candidate is not None or attempts<len(SELL_REFRESH_DELAYS) else .25)
 
-    def check_funds(self):
-        expected=self.start-len(self.receipts)*s.COST
-        self.wait(1,lambda im:s.buy_tab(im) and read_gold(im)==expected,
-                  'ยอดทองก่อนลงขายตรงกับยอดล่าสุด',5,2)
-
     def offer_wave(self):
         # With partially recovered stock, sell the extra stack first, so the
         # screens with two remaining stacks join the next wave only.
         count=max(self.stock.values())
         screens=[n for n,c in self.stock.items() if c==count]
         self.reconcile()
-        self.check_funds()
+        self.check_market()
         self.record('wave_start',sellers=screens)
         self.emit('รอไอคอนหีบชัดและตรวจป๊อปอัปขาย • จอ '+', '.join(map(str,screens)))
         kinds=self.parallel(screens,self.prepare)
@@ -123,7 +117,7 @@ class TimedSession(Session):
             if remaining>0:
                 self.emit(f'{s.NAMES[k]} • เตรียมครบ {len(group)} จอ • รอยืนยัน {remaining:.1f} วินาที')
                 self.pause(remaining)
-            self.check_funds()
+            self.check_market()
             started=self.list_group(group,k)
             self.next_sale=started+self.gap
             for n in group:
@@ -152,7 +146,7 @@ class TimedSession(Session):
         ordinal=1+sum(kind==k for kind,_ in self.receipts)
         self.record('buying',kind=k,ordinal=ordinal,left=left)
         self.buy_one(k,ordinal)
-        self.emit(f'{s.NAMES[k]} • ยอดตรง {self.batch_size-left+1}/{self.batch_size} กอง • รวม {len(self.receipts)*s.SIZE} กล่อง'
+        self.emit(f'{s.NAMES[k]} • รับของแล้ว {self.batch_size-left+1}/{self.batch_size} กอง • รวม {len(self.receipts)*s.SIZE} กล่อง'
                   f' • กองนี้ {time.monotonic()-started:.1f} วินาที')
         if left==1:
             self.emit(f'{s.NAMES[k]} • ตรวจจอขายทั้งชุด {self.batch_size} กอง')
@@ -168,13 +162,13 @@ class TimedSession(Session):
     def _run(self,approved):
         if not self.live or self.sent or self.receipts or self.confirmed:
             raise Halt('ต้องเปิดงานใหม่และยืนยันก่อนเริ่ม')
-        stock,self.start=self.scan()
-        if (stock,self.start)!=approved:
-            raise Halt('ยอดหรือจำนวนกองเปลี่ยน กรุณาตรวจใหม่')
+        stock=self.scan()
+        if stock!=approved:
+            raise Halt('จำนวนกองเปลี่ยน กรุณาตรวจใหม่')
         self.stock=dict(stock)
         self.budget=sum(stock.values())*s.COST
-        if not 0<self.budget<=self.start:
-            raise Halt('ไม่พบกองใหม่หรือมีทองไม่พอ')
+        if self.budget<=0:
+            raise Halt('ไม่พบกองใหม่สำหรับรอบนี้')
         self.open_rows={n:() for n in stock}
         deferred=False
         while any(self.stock.values()) or self.queue:
@@ -196,7 +190,7 @@ class TimedSession(Session):
                 self.pause(min(prepare_at,buy_at)-now)
         if (len(self.receipts)*s.COST!=self.budget or len(self.receipts)!=len(self.confirmed)
                 or any(self.open_rows.values())):
-            raise Halt('จำนวนหีบ ยอดทอง หรือรายการค้างไม่ตรง')
+            raise Halt('จำนวนกองที่รับและลงขายไม่ตรงกับแผน หรือมีรายการค้าง')
         self.record('done',count=len(self.receipts),spent=self.budget)
         return len(self.receipts)
 

@@ -8,14 +8,14 @@ from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from test_timed_flow import ClockSession, Halt, buyer_image, panel
-from test_portable import gold_image
+from test_portable import seller_image
 from PIL import Image
 import seller
 
 
-def listing(balance,kind=2):
+def listing(kind=2):
     im=buyer_image('listing',kind)
-    im.paste(gold_image(balance).crop((0,0,1920,180)),(0,0))
+    im.paste('black',(1430,20,1740,98))
     return im
 
 
@@ -28,19 +28,33 @@ class BatchTests(unittest.TestCase):
         self.events=[]
         b._on_event=self.events.append
 
-    def test_nine_gold_proofs_and_no_seller_io_between_them(self):
+    def test_scan_only_checks_tabs_and_stock_without_reading_gold(self):
+        b=self.b
+        b.d={n:type('Screen',(),{'index':n})() for n in range(1,11)}
+        buy=seller_image('buy')
+        buy.paste('black',(720,0,880,49))
+        sell=panel((),3)
+        b.shot=lambda n:buy if n==1 else sell
+        with patch('balance.read_gold',side_effect=AssertionError('unexpected header read')):
+            self.assertEqual(b.scan(),{n:3 for n in range(2,11)})
+            b.check_market()
+            buy.paste('black',(0,58,930,92))
+            with self.assertRaises(Halt): b.scan()
+        self.assertFalse(b.taps)
+
+    def test_nine_reward_proofs_and_no_seller_io_between_them(self):
         b=self.b
         b.queue.append([2,9,0])
         b.open_rows={n:(3,2) for n in range(2,11)}
         b.confirmed={(2,n) for n in b.open_rows}
-        b.start=b.budget=85000
+        b.budget=45000
         b.search=lambda k:None
         search=buyer_image('search',2)
         purchase=buyer_image('purchase',2)
         confirm=buyer_image('confirm',2)
         banner=Image.new('RGB',(960,540))
         old,new=panel((3,2)),panel((3,))
-        offers=[listing(b.start-5000*i) for i in range(10)]
+        offers=[listing() for i in range(10)]
         seller_reads=[]
         def shot(n):
             charged=b.taps.count((1,545,450))
@@ -50,9 +64,7 @@ class BatchTests(unittest.TestCase):
             if not b.taps:return search
             last=b.taps[-1]
             if last==(1,545,450):return banner
-            if last==(1,500,166):
-                if len(b.taps)>1 and b.taps[-2]==(1,545,450):return offers[charged]
-                return purchase
+            if last==(1,500,166):return purchase
             if last==(1,697,465):return confirm
             return offers[charged]
         b.shot=shot
@@ -64,29 +76,30 @@ class BatchTests(unittest.TestCase):
             while b.queue:b.receive()
         self.assertEqual(set(seller_reads),{0,9})
         self.assertEqual(b.taps.count((1,545,450)),9)
-        self.assertEqual(b.taps.count((1,500,166)),18)
+        self.assertEqual(b.taps.count((1,500,166)),9)
+        self.assertEqual(b.taps.count((1,480,514)),9)
         self.assertEqual(len(b.receipts),9)
         self.assertEqual(b.open_rows,{n:(3,) for n in range(2,11)})
-        self.assertEqual([e['after'] for e in self.events if e['event']=='paid'],
-                         list(range(80000,35000,-5000)))
+        self.assertEqual([e['price'] for e in self.events if e['event']=='paid'],[5000]*9)
         self.assertEqual([e['cleared'] for e in self.events if e['event']=='seller_check'],
                          [list(range(2,11))])
         for i in range(1,9):
             self.assertLess(times['offer_open',i+1]-times['paid',i],.1)
 
-    def test_next_price_changed_after_previous_exact_balance(self):
+    def test_next_price_changed_after_previous_reward(self):
         b=self.b
-        b.start=85000
         b.budget=10000
         b.confirmed={(2,2),(2,3)}
-        b.frame=listing(80000)
-        with patch('seller.reward',return_value=False),patch('seller.listing_open',return_value=True):
-            b.settle(2,1,85000)
+        b.frame=listing()
+        b.sent.add(('buy',2,1))
+        with patch('seller.reward',side_effect=lambda im:not b.taps), \
+             patch('seller.listing_open',side_effect=lambda im:bool(b.taps)):
+            b.settle(2,1)
             b.frame.paste('red',(1390,310,1420,354))
             with self.assertRaisesRegex(Halt,'unit'):
                 b.buy_one(2,2)
         self.assertEqual(b.receipts,{(2,1)})
-        self.assertEqual(b.taps,[(1,870,512)]*2)
+        self.assertEqual(b.taps,[(1,480,514)]+[(1,870,512)]*2)
 
     def test_partial_update_refreshes_only_uncleared_sellers(self):
         b=self.b

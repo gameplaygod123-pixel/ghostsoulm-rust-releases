@@ -180,6 +180,17 @@ def search_enabled(image):
     a=frame(image)
     return bool((a[151:179,817:925,1] - a[151:179,817:925,0]).mean()>43)
 
+def loading(image):
+    # The game leaves the whole first offer visible underneath NOW LOADING.
+    # Require the white sprite and lettering together, outside the offer.
+    scale = 2 if image.size == (1920,1080) else 1
+    area = image.crop(tuple(scale*n for n in (421,233,538,302))).convert('RGB')
+    if scale==2:
+        area=area.resize((117,69),Image.Resampling.BILINEAR)
+    white=np.min(np.asarray(area),axis=2)>243
+    return bool(white[:49,43:76].sum()>120 and white[54:].sum()>30
+                and white[:49,:34].sum()<100)
+
 def reward(image):
     # A darkened list with the gold "received item" banner. The dismiss tap
     # is outside the confirmation buttons. Never tap a bright purchase dialog.

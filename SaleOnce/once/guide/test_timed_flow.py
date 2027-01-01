@@ -63,8 +63,7 @@ class TimedControlTests(unittest.TestCase):
     def test_exact_image_never_refreshes(self):
         b=self.bot
         b.frame=buyer_image('listing',2)
-        with patch('flow.read_gold',return_value=150778):
-            b.wait_offer(2,150778)
+        b.wait_offer(2)
         self.assertFalse(b.taps)
 
     def test_search_rechecks_the_result_not_the_text_field(self):
@@ -89,34 +88,37 @@ class TimedControlTests(unittest.TestCase):
 
     def test_bad_unit_price_after_five_orders(self):
         b=self.bot
-        b.start=180778
         b.budget=45000
         b.confirmed={(2,n) for n in range(2,11)}
         b.receipts={(2,n) for n in range(1,6)}
         b.frame=buyer_image('listing',2)
         b.frame.paste('red',(1390,310,1420,354))
-        with patch('flow.read_gold',return_value=155778),patch('seller.listing_open',return_value=True):
+        with patch('seller.listing_open',return_value=True):
             with self.assertRaisesRegex(Halt,'unit'): b.buy_one(2,6)
         self.assertEqual(b.taps,[(1,870,512)]*2)
         self.assertEqual(len(b.receipts),5)
         self.assertFalse(b.sent)
 
-    def test_missing_receipt_blocks_next_purchase(self):
+    def test_missing_receipt_blocks_resubmission_before_opening_row(self):
         b=self.bot
+        b.budget=5000
+        b.confirmed={(2,2)}
+        b.sent.add(('buy',2,1))
         b.frame=buyer_image('listing',2)
-        with patch('flow.read_gold',return_value=150778):
-            with self.assertRaises(Halt): b.wait_offer(2,155778)
+        with self.assertRaises(Halt): b.buy_one(2,1)
         self.assertFalse(b.taps)
 
-    def test_delayed_reward_debit_counted_once(self):
+    def test_delayed_reward_counted_once(self):
         b=self.bot
-        b.frame=buyer_image('listing',2)
-        with patch('seller.reward',side_effect=[True,True,False,False,False,False]), \
-             patch('seller.listing_open',return_value=True), \
-             patch('flow.read_gold',side_effect=[None,155778,150778,150778]):
-            b.settle(2,6,155778)
+        row=buyer_image('listing',2)
+        banner=seller_image('sell2')
+        b.sent.add(('buy',2,6))
+        with patch.object(b,'shot',side_effect=[row,row,banner,banner,row,row]), \
+             patch('seller.reward',side_effect=lambda im:im is banner), \
+             patch('seller.listing_open',side_effect=lambda im:im is row):
+            b.settle(2,6)
         self.assertEqual(b.receipts,{(2,6)})
-        self.assertEqual(b.taps,[(1,500,166)])
+        self.assertEqual(b.taps,[(1,480,514)])
 
     def test_single_final_tap_even_when_listing_lags(self):
         b=self.bot

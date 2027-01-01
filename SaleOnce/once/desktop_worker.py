@@ -142,22 +142,22 @@ def run(home,args,*,dry=False):
             else:
                 session=Session(devices,emit,**options)
             plan=session.scan()
-            total=sum(plan[0].values())
+            total=sum(plan.values())
             emit(f'จอ 1 ซื้อคืน • จอ 2–10 ขาย • {total} กอง • {total*SIZE} กล่อง • วงเงิน {total*COST:,} ทอง')
             if dry:
                 emit('ตรวจจออย่างเดียว • ไม่ส่งคำสั่งสัมผัสหรือซื้อขาย')
                 return
             if total==0: raise Halt('ไม่พบกองหีบชนิดที่รองรับ')
-            emit('ซื้อเร็ว • ตรวจยอดทุกกอง ตรวจจอขายตอนจบชุด • อาจซื้อของผู้ขายอื่นที่ตั้งราคาเท่ากัน')
-            progress=Progress(home,opts.gap,plan[0],opts.scheduled)
+            emit('ซื้อเร็ว • ตรวจราคาและป๊อปอัปรับของ ไม่อ่านยอดทอง • ตรวจจอขายตอนจบชุด • อาจซื้อของผู้ขายอื่นที่ตั้งราคาเท่ากัน')
+            progress=Progress(home,opts.gap,plan,opts.scheduled)
             count=session.run(plan,on_event=progress)
             emit(f'เสร็จครบ {count} กอง รวม {count*SIZE} กล่อง • ตรวจรายการขายแล้ว')
         except Exception as e:
             if progress:progress({'event':'error'})
             if session:
                 session.record('stopped',reason=str(e))
-                emit(f'ยืนยันขายแล้ว {len(session.confirmed)} กอง ตรวจยอดซื้อแล้ว {len(session.receipts)} กอง')
-                if session.sent:emit('ตรวจรายการค้างและยอดทองก่อนเริ่มใหม่ ระบบไม่กดยืนยันซ้ำหรือยกเลิกของในตลาดเอง')
+                emit(f'ยืนยันขายแล้ว {len(session.confirmed)} กอง รับของแล้ว {len(session.receipts)} กอง')
+                if session.sent:emit('ตรวจรายการค้างและของที่ได้รับก่อนเริ่มใหม่ ระบบไม่กดยืนยันซ้ำหรือยกเลิกของในตลาดเอง')
             raise
         finally:
             stop.set()

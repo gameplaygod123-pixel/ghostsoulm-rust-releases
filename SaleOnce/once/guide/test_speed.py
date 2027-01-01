@@ -17,7 +17,6 @@ class FastChecks(unittest.TestCase):
         self.addCleanup(stack.close)
         self.b=b=ClockSession(Path(stack.enter_context(TemporaryDirectory())))
         stack.enter_context(patch('time.monotonic',side_effect=lambda:b.elapsed))
-        b.start=25000
         b.budget=seller.COST
         b.confirmed={(2,2)}
 
@@ -33,51 +32,109 @@ class FastChecks(unittest.TestCase):
         def next_frame(n):
             seen.append(len(b.taps))
             return frames.pop(0)
-        with patch.object(b,'shot',side_effect=next_frame),patch('flow.read_gold',return_value=b.start), \
-             patch.object(b,'settle') as settle:
+        with patch.object(b,'shot',side_effect=next_frame),patch.object(b,'settle') as settle:
             b.buy_one(2,1)
         self.assertFalse(frames)
         self.assertEqual(seen,[0,0,1,1,1,1,1,2,2,2,2])
         self.assertEqual(b.taps,[(1,500,166),(1,697,465),(1,545,450)])
-        settle.assert_called_once_with(2,1,b.start)
+        settle.assert_called_once_with(2,1)
 
     def test_dialog_changed_just_before_payment(self):
         b=self.b
         stages=['listing']*2+['purchase']*2+['confirm']*2
         frames=[buyer_image(x,2) for x in stages]+[buyer_image('confirm',4)]
-        with patch.object(b,'shot',side_effect=frames),patch('flow.read_gold',return_value=b.start):
+        with patch.object(b,'shot',side_effect=frames):
             with self.assertRaises(Halt):b.buy_one(2,1)
         self.assertFalse(b.sent)
         self.assertNotIn((1,545,450),b.taps)
 
-    def test_matching_listing_cannot_skip_unstable_balance(self):
+    def test_stop_during_final_price_check_prevents_confirmation(self):
         b=self.b
-        b.frame=buyer_image('listing',2)
-        b.receipts.add((2,1))
-        with patch('flow.read_gold',side_effect=[21192,20000,21192,20000,20000]) as gold:
-            b.wait_offer(2,20000)
-        self.assertEqual(gold.call_count,5)
+        frames=[buyer_image(stage,2) for stage in
+                ('listing','listing','purchase','purchase','confirm','confirm','confirm')]
+        def shot(n):
+            frame=frames.pop(0)
+            if not frames:
+                b.stop.set()
+            return frame
+        with patch.object(b,'shot',side_effect=shot),self.assertRaises(Halt):
+            b.buy_one(2,1)
+        self.assertTrue(b.stop.is_set())
+        self.assertFalse(b.sent)
+        self.assertEqual(b.taps,[(1,500,166),(1,697,465)])
+
+    def test_listing_ignores_unreadable_and_changing_header(self):
+        b=self.b
+        row=buyer_image('listing',2)
+        changed=row.copy()
+        changed.paste('white',(1480,10,1750,96))
+        with patch.object(b,'shot',side_effect=[row,changed]) as shot:
+            b.wait_offer(2)
+        self.assertEqual(shot.call_count,2)
+        self.assertFalse(b.taps)
+
+    def test_changed_price_in_final_recheck_prevents_payment(self):
+        b=self.b
+        for top in (212,238):
+            with self.subTest(field=top):
+                b.taps.clear()
+                frames=[buyer_image(stage,2) for stage in
+                        ('listing','listing','purchase','purchase','confirm','confirm','confirm')]
+                frames[-1].paste('red',(1160,2*top+8,1220,2*top+32))
+                with patch.object(b,'shot',side_effect=frames),self.assertRaises(Halt):
+                    b.buy_one(2,1)
+                self.assertFalse(b.sent)
+                self.assertEqual(b.taps,[(1,500,166),(1,697,465)])
+
+    def test_recent_receipt_rechecks_the_next_price_before_opening(self):
+        b=self.b
+        row=buyer_image('listing',2)
+        wrong=row.copy()
+        wrong.paste('red',(1010,312,1100,358))
+        b._paid_row=(2,b.elapsed)
+        with patch.object(b,'shot',side_effect=[wrong,row,row]) as shot:
+            b.wait_offer(2)
+        self.assertEqual(shot.call_count,3)
         self.assertFalse(b.taps)
 
     def test_visible_market_row_is_not_a_late_reward(self):
         b=self.b
         b.frame=buyer_image('listing',2)
         b.receipts.add((2,1))
-        with patch('flow.read_gold',side_effect=[None,20000,20000]), \
-             patch('seller.reward',return_value=True),patch('seller.listing_open',return_value=True):
-            b.wait_offer(2,20000)
+        with patch('seller.reward',return_value=True),patch('seller.listing_open',return_value=True):
+            b.wait_offer(2)
         self.assertFalse(b.taps)
 
     def test_late_overlay_dismissed_once_before_reading_new_price(self):
         b=self.b
-        b.frame=buyer_image('listing',2)
+        row=buyer_image('listing',2)
+        overlay=Image.new('RGB',row.size)
         b.receipts.add((2,1))
-        with patch('flow.read_gold',side_effect=[None,None,20000,20000]), \
-             patch('seller.reward',return_value=True),patch('seller.listing_open',return_value=False):
-            b.wait_offer(2,20000)
-        self.assertEqual(b.taps,[(1,500,166)])
+        with patch.object(b,'shot',side_effect=[overlay,overlay,row,row]), \
+             patch('seller.reward',side_effect=lambda im:im is overlay), \
+             patch('seller.listing_open',side_effect=lambda im:im is row):
+            b.wait_offer(2)
+        self.assertEqual(b.taps,[(1,480,514)])
 
-    def test_no_refresh_before_debit_or_when_row_already_gone(self):
+    def test_loading_above_correct_price_does_not_count_as_a_ready_row(self):
+        b=self.b
+        full=buyer_image('listing',2)
+        for scale,row in ((1,full.resize((960,540),Image.Resampling.BOX)),(2,full)):
+            with self.subTest(size=row.size):
+                loading=row.copy()
+                def white(rect):
+                    loading.paste('white',tuple(scale*v for v in rect))
+                white((470,240,490,265))
+                self.assertFalse(seller.loading(loading))
+                white((439,290,521,296))
+                self.assertTrue(seller.loading(loading))
+                with patch.object(b,'shot',side_effect=[loading,loading,row,row]) as shot:
+                    b.wait_offer(2)
+                self.assertEqual(shot.call_count,4)
+        self.assertFalse(seller.loading(Image.new('RGB',(960,540),'white')))
+        self.assertFalse(b.taps)
+
+    def test_no_refresh_before_receipt_or_when_row_already_gone(self):
         b=self.b
         b.open_rows={2:(4,2)}
         b.frame=panel((4,2))

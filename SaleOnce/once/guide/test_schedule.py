@@ -24,11 +24,11 @@ class SchedulingTests(unittest.TestCase):
     def test_44s_interval_never_preempts_nine_purchases(self):
         b=self.bot
         b.stock={n:3 for n in range(2,11)}
-        plan=(dict(b.stock),932193)
+        plan=dict(b.stock)
         b.scan=lambda:plan
         b.prepare=lambda n:5-b.stock[n]
         b.search=lambda k:None
-        b.check_funds=lambda:None
+        b.check_market=lambda:None
         b.reconcile=lambda:None
         events=[]
         def post(ids,k):

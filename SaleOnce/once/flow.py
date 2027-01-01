@@ -8,7 +8,6 @@ import logging
 import os
 import threading
 import time
-from balance import read_gold
 import buyer
 import seller as s
 
@@ -38,7 +37,6 @@ class Session:
         self.receipts = set()
         self.confirmed = set()
         self.budget = 0
-        self.start = 0
         self._paid_row = None
 
     def record(self,event,**kwargs):
@@ -127,17 +125,14 @@ class Session:
         im = self.shot(1)
         if not s.buy_tab(im):
             raise Halt('ให้จอ 1 เปิดแท็บซื้อในตลาด')
-        gold=read_gold(im)
-        if gold is None:
-            raise Halt('อ่านยอดทองจอ 1 ไม่ชัด')
         counts=self.parallel(range(2,11),stock)
-        limit=sum(counts.values())*s.COST
-        if read_gold(self.shot(1))!=gold:
-            raise Halt('ยอดทองจอซื้อยังไม่นิ่ง')
-        if limit>gold:
-            raise Halt(f'จอ 1 มี {gold:,} ทอง ต้องใช้ {limit:,} ทอง')
-        self.record('scan',stock=counts,balance=gold,budget=limit)
-        return counts,gold
+        if not s.buy_tab(self.shot(1)):
+            raise Halt('จอ 1 ออกจากแท็บซื้อระหว่างตรวจหีบ')
+        self.record('scan',stock=counts,budget=sum(counts.values())*s.COST)
+        return counts
+
+    def check_market(self):
+        self.wait(1,s.buy_tab,'แท็บซื้อก่อนลงขาย',5,2)
 
     def ready_stock(self,n,im):
         try:
@@ -252,16 +247,15 @@ class Session:
             self.confirmed.add((k,n))
         self.record('listed',screen=n,kind=k)
 
-    def wait_offer(self,k,balance):
+    def wait_offer(self,k):
         deadline=time.monotonic()+14
         refresh=time.monotonic()+2
         fast_until=refresh
         attempts=stable=0
-        # The last frame proving the debit can also prove the first
-        # observation of the next row. Always re-read before tapping it.
+        # Reuse the first view of the next row only after the reward closed.
         previous,self._paid_row=self._paid_row,None
-        if previous is not None and previous[:2]==(k,balance):
-            age=time.monotonic()-previous[2]
+        if previous is not None and previous[0]==k:
+            age=time.monotonic()-previous[1]
             if 0<=age<.25:
                 stable=1
                 self.pause(max(0,BUY_STABLE-age))
@@ -269,8 +263,7 @@ class Session:
         reason='image'
         while time.monotonic()<deadline:
             im=self.shot(1)
-            amount=read_gold(im)
-            reason=buyer.mismatch(im,'listing',k) if amount==balance else 'balance'
+            reason='loading' if s.loading(im) else buyer.mismatch(im,'listing',k)
             if not reason:
                 stable+=1
                 if stable>=2:
@@ -278,14 +271,16 @@ class Session:
                 self.pause(BUY_STABLE)
                 continue
             stable=0
-            # A late reward can cover the next row after gold has settled.
-            # Dismiss only a verified overlay, never a visible market row.
-            if (self.receipts and not late_dismissed and amount is None
+            if reason=='loading':
+                self.pause(BUY_POLL)
+                continue
+            # A lingering overlay can be dismissed, never counted twice.
+            if (self.receipts and not late_dismissed
                     and s.reward(im) and not s.listing_open(im)):
-                self.tap(1,500,166,BUY_POLL)
+                self.tap(1,480,514,BUY_POLL)
                 late_dismissed=True
                 continue
-            if reason!='balance' and attempts<2 and time.monotonic()>=refresh and s.listing_open(im):
+            if attempts<2 and time.monotonic()>=refresh and s.listing_open(im):
                 attempts+=1
                 self.record('refresh',kind=k,field=reason,attempt=attempts)
                 self.emit(f'จอ 1 ตรวจ {reason} ไม่ผ่าน • รีเฟรช {attempts}/2')
@@ -293,14 +288,11 @@ class Session:
                 refresh=time.monotonic()+3.5
             self.pause(BUY_POLL if time.monotonic()<fast_until else .18)
         im.save(self.log/f'offer-{k}-{time.time_ns()}.png')
-        if reason=='balance':
-            self.record('offer_balance_timeout',kind=k,expected=balance,observed=amount)
-            raise Halt(f'ยอดทองก่อนซื้อไม่ตรง • รอ {balance:,} อ่านได้ {amount} ห้ามซื้อเพิ่ม')
         raise Halt(f'จอ 1 แถวแรกตรวจไม่ผ่าน ({reason}) • รีเฟรช {attempts} ครั้ง หยุดก่อนซื้อ')
 
-    def settle(self,k,ordinal,before):
-        # A confirmation is irreversible. Observe the existing purchase for
-        # the entire settlement window; never resubmit or refresh here.
+    def settle(self,k,ordinal):
+        # Identical offers can remain visible during NOW LOADING. Only the
+        # received-item overlay followed by a live list proves completion.
         key=(k,ordinal)
         self._paid_row=None
         if key in self.receipts:
@@ -310,54 +302,46 @@ class Session:
         dismiss=0
         again=0
         good=0
-        after=before-s.COST
-        last_readable=None
-        irregular=0
         notified=False
         im=None
         while time.monotonic()<deadline:
             im=self.shot(1)
             now=time.monotonic()
             if not notified and now-started>=3:
-                self.emit(f'กอง {ordinal} • รอยอดหลังซื้อ {after:,} ทอง • ยังไม่ซื้อกองถัดไป')
+                self.emit(f'กอง {ordinal} • รอรับของและกลับหน้ารายการ • ไม่กดยืนยันซ้ำ')
                 notified=True
-            if s.reward(im):
+            if s.loading(im):
+                good=0
+                self.pause(BUY_POLL)
+                continue
+            listing=s.listing_open(im)
+            if not listing and s.reward(im):
                 good=0
                 if dismiss<4 and now>=again:
-                    self.tap(1,500,166,BUY_POLL)
+                    # Empty footer between Back and Refresh, outside any offer.
+                    self.tap(1,480,514,BUY_POLL)
                     dismiss+=1
                     again=time.monotonic()+.45
                 else:
                     self.pause(BUY_POLL)
                 continue
-            current=read_gold(im) if s.listing_open(im) else None
-            if current is not None:
-                last_readable=current
-            if current is not None and current not in (before,after):
-                irregular+=1
-                if irregular==1:
-                    self.record('balance_pending',kind=k,ordinal=ordinal,before=before,
-                                expected=after,observed=current,elapsed=round(now-started,3))
-                    im.save(self.log/f'balance-pending-{k}-{ordinal}.png')
-            good=good+1 if current==after else 0
+            good=good+1 if dismiss and listing else 0
             if good>=2:
                 self.check()
                 if buyer.matches(im,'listing',k):
-                    self._paid_row=(k,after,now)
+                    self._paid_row=(k,now)
                 self.receipts.add(key)
-                self.record('paid',kind=k,ordinal=ordinal,before=before,after=after,
-                            elapsed=round(now-started,3),irregular_frames=irregular,
+                self.record('paid',kind=k,ordinal=ordinal,proof='item_received',
+                            price=s.COST,elapsed=round(now-started,3),
                             reward_taps=dismiss,next_row=self._paid_row is not None)
                 im.save(self.log/f'paid-{k}-{ordinal}.png')
                 return
             self.pause(BUY_STABLE if good else (BUY_POLL if now-started<3 else .25))
         if im is not None:
             im.save(self.log/f'unsettled-{k}-{ordinal}.png')
-        self.record('payment_unverified',kind=k,ordinal=ordinal,before=before,expected=after,
-                    observed=last_readable,irregular_frames=irregular)
-        last='อ่านไม่ได้' if last_readable is None else f'{last_readable:,}'
-        raise Halt(f'กอง {ordinal} • รอยอดหลังซื้อ 25 วินาทีแล้ว ก่อนซื้อ {before:,} '
-                   f'ต้องเหลือ {after:,} ล่าสุด {last} • หยุดโดยไม่กดยืนยันซ้ำ')
+        self.record('payment_unverified',kind=k,ordinal=ordinal,reward_taps=dismiss)
+        reason='ยังไม่กลับหน้ารายการ' if dismiss else 'ไม่พบป๊อปอัปรับไอเทม'
+        raise Halt(f'กอง {ordinal} • {reason} ภายใน 25 วินาที • หยุดโดยไม่กดยืนยันซ้ำ')
 
     def buy_one(self,k,ordinal):
         if len(self.receipts)>=len(self.confirmed) or (len(self.receipts)+1)*s.COST>self.budget:
@@ -365,15 +349,16 @@ class Session:
         if (ordinal!=1+sum(t==k for t,i in self.receipts) or
             ordinal>sum(t==k for t,n in self.confirmed)):
             raise Halt('จำนวนซื้อเกินรายการที่ลงขายจริง')
-        before=self.start-len(self.receipts)*s.COST
-        self.wait_offer(k,before)
+        if ('buy',k,ordinal) in self.sent:
+            raise Halt('ส่งยืนยันกองนี้แล้ว ห้ามซื้อซ้ำ')
+        self.wait_offer(k)
         self.record('offer_open',kind=k,ordinal=ordinal)
         self.tap(1,500,166,BUY_POLL)
         self.wait(1,lambda im:buyer.matches(im,'purchase',k),'รายละเอียดซื้อ 5 ชิ้น 5,000 ทอง',9,2)
         self.tap(1,697,465,BUY_POLL)
         self.wait(1,lambda im:buyer.matches(im,'confirm',k),'ป๊อปอัปซื้อ',9,2)
         self.once(1,('buy',k,ordinal),lambda im:buyer.matches(im,'confirm',k))
-        self.settle(k,ordinal,before)
+        self.settle(k,ordinal)
 
     def seller_progress(self,k,still_open,received):
         # Require two complete, matching panel scans after a batch of debits.
@@ -431,9 +416,9 @@ class Session:
     def _run(self,approved):
         if not self.live:
             raise Halt('ยังไม่ได้ยืนยันเริ่มงาน')
-        stock,self.start=self.scan()
-        if (stock,self.start)!=approved:
-            raise Halt('ยอดหรือจำนวนกองเปลี่ยน กรุณาตรวจใหม่')
+        stock=self.scan()
+        if stock!=approved:
+            raise Halt('จำนวนกองเปลี่ยน กรุณาตรวจใหม่')
         self.budget=sum(stock.values())*s.COST
         if self.sent or self.receipts or self.budget<=0:
             raise Halt('ไม่พบกองใหม่สำหรับรอบนี้')
@@ -447,8 +432,7 @@ class Session:
             self.record('preparing',kind=k,sellers=group)
             self.emit(f'{s.NAMES[k]} • เตรียม {len(group)} กอง • จอ '+', '.join(map(str,group)))
             self.search(k)
-            if read_gold(self.shot(1))!=self.start-len(self.receipts)*s.COST:
-                raise Halt('ยอดทองจอ 1 เปลี่ยนก่อนลงขาย')
+            self.check_market()
             self.list_group(group,k)
             confirmed_at=time.time()
             wait_seconds=60
@@ -469,7 +453,7 @@ class Session:
             for i in range(1,len(group)+1):
                 started=time.monotonic()
                 self.buy_one(k,previous+i)
-                self.emit(f'{s.NAMES[k]} • ยอดตรง {i}/{len(group)} กอง • รวม {len(self.receipts)*s.SIZE} กล่อง'
+                self.emit(f'{s.NAMES[k]} • รับของแล้ว {i}/{len(group)} กอง • รวม {len(self.receipts)*s.SIZE} กล่อง'
                           f' • กองนี้ {time.monotonic()-started:.1f} วินาที')
             self.emit(f'{s.NAMES[k]} • ตรวจจอขายทั้งชุด {len(group)} กอง')
             self.seller_progress(k,still_open,len(group))
@@ -479,7 +463,7 @@ class Session:
             self.record('settled',kind=k,sellers=group)
             self.emit(f'{s.NAMES[k]} • ตรวจกองขายค้างแล้ว 0 รายการ')
         if len(self.receipts)*s.COST!=self.budget or len(self.receipts)!=len(self.confirmed):
-            raise Halt('ยอดสุดท้ายไม่ตรง')
+            raise Halt('จำนวนกองที่รับและลงขายไม่ตรงกับแผน')
         self.record('done',count=len(self.receipts),spent=self.budget)
         return len(self.receipts)
 

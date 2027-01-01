@@ -77,8 +77,7 @@ def _same(a, b):
 def matches(image: Image.Image, stage: str, kind: int) -> bool:
     """Verify one stage and kind, including 5 pieces at 1,000 gold each.
 
-    Search only verifies the item. Balance and successful settlement must
-    be checked separately by the caller.
+    Search verifies the item. The caller checks receipt of the purchase.
     """
     return mismatch(image, stage, kind) == ""
 
