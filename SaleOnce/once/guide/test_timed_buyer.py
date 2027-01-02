@@ -8,6 +8,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_portable import KINDS, POSITIONS, buyer, buyer_image
+from test_market_digits import simulate
 
 
 def sizes(image):
@@ -16,6 +17,45 @@ def sizes(image):
 
 
 class TimedBuyerChecks(unittest.TestCase):
+    def test_native_sprites_do_not_replace_name_price_or_count_checks(self):
+        patches = {
+            "listing": [("icon", "listing-icon", (175, 141))],
+            "purchase": [("icon", "purchase-icon", (201, 110))],
+            "confirm": [("icon", "confirm-icon", (352, 108)),
+                        ("btn", "confirm-btn", (488, 433))],
+        }
+        for stage, sprites in patches.items():
+            for kind in KINDS:
+                with self.subTest(stage=stage, kind=kind):
+                    im = buyer_image(stage, kind).resize((960, 540), Image.Resampling.BOX)
+                    if stage != "listing":
+                        im = simulate(im, stage, 6)
+                    for _, label, pos in sprites:
+                        with Image.open(buyer._DATA / f"{label}-540.png") as sprite:
+                            im.paste(sprite, pos)
+                    self.assertTrue(buyer.matches(im, stage, kind, 6))
+                    for other in set(KINDS) - {kind}:
+                        self.assertEqual(buyer.mismatch(im, stage, other, 6), "name")
+                    if stage != "listing":
+                        self.assertEqual(buyer.mismatch(im, stage, kind, 5), "qty")
+                    for field in ("unit", "name", *(item[0] for item in sprites)):
+                        wrong = im.copy()
+                        wrong.paste("black", buyer._BOXES[stage][field])
+                        self.assertEqual(buyer.mismatch(wrong, stage, kind, 6), field)
+
+    def test_unit_sort_needs_both_headers_and_first_row_unit_price(self):
+        im = buyer_image("listing", 2).resize((960, 540), Image.Resampling.BOX)
+        with Image.open(buyer._DATA / "listing-sort-unit-540.png") as headers:
+            self.assertEqual(headers.size, (323, 34))
+            im.paste(headers, (434, 94))
+        self.assertTrue(buyer.matches(im, "listing", 2))
+        for box in [(563, 98, 589, 125), (721, 98, 752, 125)]:
+            damaged = im.copy()
+            damaged.paste("gray", box)
+            self.assertEqual(buyer.mismatch(damaged, "listing", 2), "sort")
+        im.paste("black", (702, 159, 707, 172))
+        self.assertEqual(buyer.mismatch(im, "listing", 2), "unit")
+
     def test_native_search_icon_still_requires_first_row_and_correct_name(self):
         image = buyer_image("search", 2).resize((960, 540), Image.Resampling.BOX)
         with Image.open(buyer._DATA / "search-icon-540.png") as icon:
@@ -24,7 +64,7 @@ class TimedBuyerChecks(unittest.TestCase):
         self.assertTrue(buyer.matches(image, "search", 2))
         for other in (3, 4):
             self.assertEqual(buyer.mismatch(image, "search", other), "name")
-        with patch.object(buyer, "_native_search_icon", return_value=None):
+        with patch.object(buyer, "_native_patch", return_value=None):
             self.assertEqual(buyer.mismatch(image, "search", 2), "icon")
         # Leave an intact icon on the next row, but exceed the RGB tolerance
         # by just one level in a single channel of the first row.

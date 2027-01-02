@@ -63,13 +63,25 @@ def _samples(stage, field, kind):
     return full, reduced
 
 
-@lru_cache(maxsize=1)
-def _native_search_icon():
-    # Raw first-row MuMu pixels, without the 2x archive's interpolation border.
-    x, y, right, bottom = _BOXES["search"]["icon"]
+# Native MuMu sprites can be sharper than the archived 2x samples. The
+# visible part of the icon differs by stage, including the stack badge.
+# Only these fields have an alternative. Text, prices and counts still
+# have to pass their own checks in the same frame.
+_NATIVE_PATCHES = {
+    ("search", "icon"): "search-icon",
+    ("listing", "icon"): "listing-icon",
+    ("purchase", "icon"): "purchase-icon",
+    ("confirm", "icon"): "confirm-icon",
+    ("confirm", "btn"): "confirm-btn",
+    ("listing", "sort"): "listing-sort-unit",
+}
+
+
+@lru_cache(maxsize=len(_NATIVE_PATCHES))
+def _native_patch(label, size):
     try:
-        with Image.open(_DATA / "search-icon-540.png") as ref:
-            if ref.mode == "RGB" and ref.size == (right - x, bottom - y):
+        with Image.open(_DATA / f"{label}-540.png") as ref:
+            if ref.mode == "RGB" and ref.size == size:
                 return np.asarray(ref, dtype=np.int16)
     except (OSError, ValueError):
         pass
@@ -132,14 +144,16 @@ def mismatch(image: Image.Image, stage: str, kind: int, qty=REFERENCE_QTY) -> st
                 if not _same(np.asarray(region, dtype=np.int16), full):
                     return field
                 continue
-            region = image.crop((x-_PAD, y-_PAD, right+_PAD, bottom+_PAD)).convert("RGB")
-            if stage == "search" and field == "icon":
-                # All three chest types share the icon. A native match verifies
-                # only this field; the next field still checks the exact name.
-                icon = _native_search_icon()
-                pixels = np.asarray(region, dtype=np.int16)[_PAD:-_PAD, _PAD:-_PAD]
-                if icon is not None and _same(pixels, icon):
+            label = _NATIVE_PATCHES.get((stage, field))
+            if label:
+                # The alternate sort highlights the unit-price header. Require
+                # BOTH columns in that state, not just a gray total-price tab.
+                end = 757 if field == "sort" else right
+                ref = _native_patch(label, (end - x, bottom - y))
+                patch = image.crop((x, y, end, bottom)).convert("RGB")
+                if ref is not None and _same(np.asarray(patch, dtype=np.int16), ref):
                     continue
+            region = image.crop((x-_PAD, y-_PAD, right+_PAD, bottom+_PAD)).convert("RGB")
             if direct:
                 # MuMu archives enlarge the device's original RGB by 2x.
                 large = region.resize((region.width*2, region.height*2), Image.Resampling.BILINEAR)
