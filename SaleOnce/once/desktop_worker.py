@@ -160,13 +160,16 @@ def run(home,args,*,dry=False):
             emit(f'ซื้อเร็ว • ตรวจราคาชิ้นละ {PRICE:,} ทอง ข้ามราคารวมและยอดทอง • ตรวจป๊อปอัปรับของทุกกอง ตรวจจอขายตอนจบชุด • อาจซื้อของผู้ขายอื่นที่ตั้งราคาเท่ากัน')
             progress=Progress(home,opts.gap,plan,opts.scheduled)
             count=session.run(plan,on_event=progress)
+            if session.skipped:
+                skipped=[q for stacks in session.skipped.values() for q in stacks]
+                emit(f'เว้นหีบนอกกลุ่มที่รองรับ {len(skipped)} กอง รวม {sum(skipped)} กล่องไว้ในกระเป๋า')
             emit(f'เสร็จครบ {count} กอง รวม {session.received_items} กล่อง • ตรวจรายการขายแล้ว')
         except Exception as e:
             if progress:progress({'event':'error'})
             if session:
                 session.record('stopped',reason=str(e))
                 emit(f'ตรวจพบรายการหลังลงขายแล้ว {len(session.confirmed)} กอง รับของแล้ว {len(session.receipts)} กอง')
-                pending=sorted(key[1] for key in session.sent-session.confirmed if len(key)==2)
+                pending=sorted({key[1] for key in session.sent-session.confirmed if key[0] in NAMES})
                 if pending:
                     emit('ยังตรวจผลขายไม่ได้ • จอ '+', '.join(map(str,pending))+' • ของอาจลงตลาดแล้ว')
                 if session.sent:emit('ตรวจรายการค้างและของที่ได้รับก่อนเริ่มใหม่ ระบบไม่กดยืนยันซ้ำหรือยกเลิกของในตลาดเอง')

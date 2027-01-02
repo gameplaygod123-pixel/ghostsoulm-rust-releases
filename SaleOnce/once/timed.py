@@ -22,12 +22,13 @@ class TimedSession(Session):
         self.next_sale=0
         self.current=None
         self.batch_size=0
+        self.drain_before_wave=False
 
     def ready_stock(self,n,im):
         try:
             return (self.seller_rows(n,im)==self.open_rows[n]
-                    and len(self.remaining[n])==self.stock[n]>0
-                    and s.stack_sizes(im)==self.remaining[n])
+                    and bool(self.remaining[n])
+                    and s.stack_sizes(im)==self.skipped.get(n,())+self.remaining[n])
         except ValueError:
             return False
 
@@ -101,18 +102,24 @@ class TimedSession(Session):
             self.pause(SELL_POLL if candidate is not None or attempts<len(SELL_REFRESH_DELAYS) else .25)
 
     def offer_wave(self):
-        # With partially recovered stock, sell the extra stack first, so the
-        # screens with two remaining stacks join the next wave only.
+        # Small, distinct inventories keep the original staggered schedule.
+        # Repeated stacks use one slot per seller until this wave has settled.
         count=max(self.stock.values())
-        screens=[n for n,c in self.stock.items() if c==count]
+        screens=[n for n,c in self.stock.items() if c and (self.drain_before_wave or c==count)]
         self.reconcile()
         self.check_market()
         self.record('wave_start',sellers=screens)
         self.emit('ตรวจชื่อหีบ จำนวน และราคาต่อชิ้นก่อนลงขาย • จอ '+', '.join(map(str,screens)))
         kinds=self.parallel(screens,self.prepare)
-        for k in sorted(set(kinds.values())):
+        for n,k in kinds.items():
+            self.stock[n]=len(self.remaining[n])
+            if k is None and self.stock[n]:
+                if not self.queue:
+                    raise Halt(f'จอ {n} ยังมีกองที่ไม่ได้ตรวจผล')
+                self.drain_before_wave=True
+        for k in sorted(set(kinds.values())-{None}):
             group=[n for n in screens if kinds[n]==k]
-            if k not in s.NAMES or any((k,n) in self.sent for n in group):
+            if k not in s.NAMES or any(self.lot_key(k,n) in self.sent for n in group):
                 raise Halt('ชนิดหีบไม่ถูกต้องหรือมีการยืนยันไปแล้ว')
             self.record('preparing',kind=k,sellers=group)
             if not self.confirmed:
@@ -131,7 +138,7 @@ class TimedSession(Session):
             self.queue.append([k,len(group),time.monotonic()+60])
             self.record('waiting',kind=k,sellers=group,confirmed_at_epoch=confirmed,
                         expected_visible_at_epoch=confirmed+60)
-            items=sum(self.lots[k,n] for n in group)
+            items=sum(self.lot_size(k,n) for n in group)
             self.emit(f'{s.NAMES[k]} • ตรวจรายการลงขายครบ {len(group)} กอง • {items} กล่อง • รอขึ้นตลาด 60 วินาที')
         self.reconcile()
 
@@ -169,6 +176,7 @@ class TimedSession(Session):
         if not self.live or self.sent or self.receipts or self.confirmed:
             raise Halt('ต้องเปิดงานใหม่และยืนยันก่อนเริ่ม')
         self.stock=self.start_plan(approved)
+        self.drain_before_wave=any(count>3 for count in self.stock.values())
         if self.budget<=0:
             raise Halt('ไม่พบกองใหม่สำหรับรอบนี้')
         self.open_rows={n:() for n in self.stock}
@@ -176,7 +184,8 @@ class TimedSession(Session):
         while any(self.stock.values()) or self.queue:
             self.check()
             now=time.monotonic()
-            prepare_at=self.next_sale-PREPARE_LEAD if any(self.stock.values()) else float('inf')
+            can_prepare=any(self.stock.values()) and not (self.drain_before_wave and self.queue)
+            prepare_at=self.next_sale-PREPARE_LEAD if can_prepare else float('inf')
             buy_at=self.queue[0][2] if self.queue else float('inf')
             # Finish buying and verifying the whole batch before any new
             # editor can cover the seller panels.

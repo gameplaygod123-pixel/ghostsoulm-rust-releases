@@ -56,23 +56,28 @@ def inventory_sizes(image):
         raise ValueError('ต้องอยู่แท็บขายที่ว่าง 0/20 และเลือกหมวดกล่อง')
     return stack_sizes(image)
 
+def slot_center(index):
+    return stock_digits.slot_center(index)
+
 def stack_sizes(image):
-    """Read each consecutive ordinary chest, in the game's inventory order."""
+    """Read contiguous chest slots. The preview identifies each actual kind."""
     a=frame(image)
     sizes=[]
-    for col in range(4):
-        offset=81*col
-        rect=(570,117,605,151)
-        icon = crop(a,(570+offset,117,605+offset,151))
-        sample = crop(ref('empty'),rect)
+    sample=crop(ref('empty'),(570,117,605,151))
+    for index in range(stock_digits.SLOTS):
+        x,y=slot_center(index)
+        icon=crop(a,(x-17,y-18,x+18,y+16))
         if corr(icon,sample) < .86:
             break
-        if col == 3:
-            raise ValueError('พบเกินสามกอง กรุณาแยกหีบ Artisan ออกก่อน')
-        qty=stock_digits.quantity(image,col)
+        qty=stock_digits.quantity(image,index)
         if type(qty) is not int or qty<1:
-            raise ValueError(f'อ่านจำนวนหีบช่อง {col+1} ไม่ชัด')
+            raise ValueError(f'อ่านจำนวนหีบช่อง {index+1} ไม่ชัด')
         sizes.append(qty)
+    else:
+        # The next icon is visible but its quantity is cut off by the footer.
+        offset=stock_digits.FULL_ROWS*stock_digits.PITCH
+        if corr(crop(a,(570,117+offset,605,151+offset)),sample) >= .86:
+            raise ValueError(f'พบหีบเกิน {stock_digits.SLOTS} กอง แถวล่างแสดงจำนวนไม่ครบ')
     return tuple(sizes)
 
 def stock(image):
@@ -137,8 +142,8 @@ def retry_editor(image,original,qty):
             patch.size,Image.Resampling.BILINEAR),dtype=np.float32)
     return bool(np.abs(crop(a,rect)-expected).max()<=6)
 
-def preview(image,qty=REFERENCE_QTY):
-    """Identify a sale from the name, expected count and unit price only."""
+def _review_name(image,qty):
+    """Return the name field only after verifying quantity and unit price."""
     if not market_digits.matches(image,'preview',qty):
         return None
 
@@ -150,10 +155,35 @@ def preview(image,qty=REFERENCE_QTY):
     if corr(obs,expected)<.946 or np.max(diff)>46 or np.max(diff.mean(0))>9:
         return None
 
-    name = (424,123,605,156)
-    actual = market_digits.reference_crop(image,name)
-    matches = [k for k in NAMES if _similar(actual,crop(ref(f'sell{k}'),name),.945,8)]
+    return market_digits.reference_crop(image,_NAME)
+
+_NAME = (424,123,605,156)
+
+def preview(image,qty=REFERENCE_QTY):
+    """Identify a sale from the name, expected count and unit price only."""
+    actual = _review_name(image,qty)
+    if actual is None:
+        return None
+    matches = [k for k in NAMES if _similar(actual,crop(ref(f'sell{k}'),_NAME),.945,8)]
     return matches[0] if len(matches)==1 else None
+
+def can_cancel_review(image):
+    # Extra UI checks are only for backing out of an unsubmitted review.
+    a=frame(image)
+    return all(same(a,ref('sell2'),r,.94,9) for r in (
+        (415,60,548,88),(355,435,466,463)))
+
+def unsupported_review(image,qty,previous):
+    """Two stable, nonblank names outside the allowlist, never proof of a sale."""
+    name=_review_name(image,qty)
+    if name is None or previous is None or not can_cancel_review(image):
+        return False
+    before=_review_name(previous,qty)
+    if before is None or not can_cancel_review(previous) or not _similar(name,before,.99,2):
+        return False
+    ink=name.mean(2)
+    return (215<ink.mean()<244 and (ink<200).sum()>60
+            and all(corr(name,crop(ref(f'sell{k}'),_NAME))<.80 for k in NAMES))
 
 def listed(image,kind,qty=REFERENCE_QTY):
     if type(kind) is not int or kind not in NAMES:

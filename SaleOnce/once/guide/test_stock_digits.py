@@ -6,6 +6,7 @@ import unittest
 from PIL import Image, ImageDraw, ImageEnhance
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import seller
 from stock_digits import quantity
 
 
@@ -18,13 +19,15 @@ def screen():
 def badge(image, column, text):
     """Synthetic block font and exposed grey floor for testing boundary cases."""
     draw = ImageDraw.Draw(image)
+    slot_row, column = divmod(column, 5)
+    dy = slot_row * 81
     end = 614 + column * 81
     strip = (174, 176, 179, 182, 183, 185, 186, 185, 182, 175, 167, 159, 155, 155, 160)
     for y, grey in enumerate(strip, 152):
-        draw.line((end-6, y, end+5, y), fill=(grey,)*3)
+        draw.line((end-6, y+dy, end+5, y+dy), fill=(grey,)*3)
     for pos, char in enumerate(text[::-1]):
         x = end-10*pos
-        draw.rectangle((x-4, 152, x+4, 166), fill=(80,)*3)
+        draw.rectangle((x-4, 152+dy, x+4, 166+dy), fill=(80,)*3)
         # Each row is three blocks. A centred stem distinguishes 1 from 7.
         rows = {
             "0": ("###", "#.#", "#.#", "#.#", "###"),
@@ -41,7 +44,19 @@ def badge(image, column, text):
         for row, (top, bottom) in zip(rows, ((153,155), (156,157), (158,160), (161,163), (164,165))):
             for bit, dx in zip(row, (-3, 0, 3)):
                 if bit == "#":
-                    draw.rectangle((x+dx-1, top, x+dx+1, bottom), fill=(245,)*3)
+                    draw.rectangle((x+dx-1, top+dy, x+dx+1, bottom+dy), fill=(245,)*3)
+
+
+def grid(sizes):
+    """Draw the native five-column grid independently of the detector."""
+    image = screen()
+    slot = image.crop((553, 99, 625, 171))
+    image.paste((156,)*3, (549, 98, 950, 488))
+    for index, count in enumerate(sizes):
+        row, col = divmod(index, 5)
+        image.paste(slot, (553 + 81*col, 99 + 81*row))
+        badge(image, index, "" if count == 1 else str(count))
+    return image
 
 
 class StockDigits(unittest.TestCase):
@@ -64,6 +79,31 @@ class StockDigits(unittest.TestCase):
             badge(image, col, text)
         self.assertEqual([quantity(image, col) for col in range(3)], [4, 12, 100])
 
+    def test_mixed_stacks_wrap_to_new_rows(self):
+        for sizes in ((50,30,50,30,50,30), (50,49,50,49,50,50,3), tuple(range(1,21))):
+            image = grid(sizes)
+            for frame in (image, image.resize((1920,1080), Image.Resampling.BILINEAR)):
+                with self.subTest(sizes=sizes, size=frame.size):
+                    self.assertEqual(seller.inventory_sizes(frame), sizes)
+                    self.assertEqual(seller.inventory(frame), len(sizes))
+
+    def test_slot_centers_and_clipped_fifth_row(self):
+        for index, point in ((0,(587,135)), (4,(911,135)), (5,(587,216)), (19,(911,378))):
+            self.assertEqual(seller.slot_center(index), point)
+        for invalid in (-1, 20, True, 3.5):
+            with self.assertRaises(ValueError):
+                seller.slot_center(invalid)
+        with self.assertRaisesRegex(ValueError, "20"):
+            seller.stack_sizes(grid((50,)*21))
+
+    def test_gap_or_unreadable_badge_beyond_first_row(self):
+        image = grid((50,)*8)
+        image.paste("black", (687,232,702,250))
+        with self.assertRaisesRegex(ValueError, "7"):
+            seller.stack_sizes(image)
+        image.paste("grey", (553,180,625,252))
+        self.assertEqual(seller.stack_sizes(image), (50,)*5)
+
     def test_unreadable_must_not_become_a_single_chest(self):
         for fill in (0, 120, 174, 255):
             image = screen()
@@ -80,7 +120,7 @@ class StockDigits(unittest.TestCase):
             badge(image, 0, invalid)
             self.assertIsNone(quantity(image, 0))
         image = screen()
-        for invalid in (-1, 3, None, 1.0, True):
+        for invalid in (-1, 20, None, 1.0, True):
             self.assertIsNone(quantity(image, invalid))
         self.assertIsNone(quantity(image.resize((480, 270)), 0))
         self.assertIsNone(quantity(None, 0))

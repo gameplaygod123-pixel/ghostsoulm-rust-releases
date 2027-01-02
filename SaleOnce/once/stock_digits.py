@@ -6,6 +6,21 @@ import numpy as np
 from PIL import Image
 
 
+# The market clips the fifth inventory row at the bottom of the screen.
+COLUMNS = 5
+FULL_ROWS = 4
+PITCH = 81
+SLOTS = COLUMNS * FULL_ROWS
+
+
+def slot_center(index: int) -> tuple[int, int]:
+    """Native tap location of a fully visible slot, in row-major order."""
+    if type(index) is not int or not 0 <= index < SLOTS:
+        raise ValueError("Invalid inventory slot")
+    row, column = divmod(index, COLUMNS)
+    return 587 + column * PITCH, 135 + row * PITCH
+
+
 @lru_cache(maxsize=1)
 def _chest():
     with Image.open(Path(__file__).with_name("seller-data") / "empty.png") as image:
@@ -49,15 +64,15 @@ def _clear(label, x):
     return patch.min() >= 145 and patch.max() <= 192 and 162 <= patch.mean() <= 182 and patch.std() >= 2
 
 
-def quantity(image: Image.Image, col: int) -> int | None:
+def quantity(image: Image.Image, index: int) -> int | None:
     """Identify 1–999 chests or return None for an unreadable or non-chest slot."""
-    if type(col) is not int or not 0 <= col <= 2 or not isinstance(image, Image.Image):
+    if type(index) is not int or not 0 <= index < SLOTS or not isinstance(image, Image.Image):
         return None
     if image.size not in ((960, 540), (1920, 1080)):
         return None
     scale = image.width // 960
-    offset = col * 81
-    area = image.crop(tuple(v * scale for v in (570+offset, 117, 622+offset, 169)))
+    x, y = slot_center(index)
+    area = image.crop(tuple(v * scale for v in (x-17, y-18, x+35, y+34)))
     if "A" in area.getbands() and area.getchannel("A").getextrema()[0] != 255:
         return None
     area = area.convert("RGB")
