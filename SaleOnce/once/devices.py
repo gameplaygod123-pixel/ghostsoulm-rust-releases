@@ -20,7 +20,7 @@ from PIL import Image
 _SIZE = (960, 540)
 _BYTES = _SIZE[0] * _SIZE[1] * 4
 _TIMEOUT = 10.0
-_NAME = re.compile(r"ghost m-([1-9]|10)", re.IGNORECASE | re.ASCII)
+_NAME = re.compile(r"ghost(?: m-|m )([1-9]|10)", re.IGNORECASE | re.ASCII)
 # Only installed application paths. Never search PATH, cwd or an SDK next to the script.
 _ROOTS = (
     Path("D:/MuMuPlayerGlobal"),

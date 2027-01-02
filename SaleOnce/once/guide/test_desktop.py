@@ -11,6 +11,13 @@ import devices
 from desktop_worker import Progress, Halt, validate, parse, monitor
 
 class DesktopTests(unittest.TestCase):
+    def test_device_name_aliases(self):
+        rows = [dict(index=i, name=name, is_process_started=True, is_android_started=True)
+                for i, name in enumerate(['ghostm 1', 'ghost m-3', 'ghostm 10', 'ghostm 11'])]
+        self.assertEqual(list(devices._targets(rows)), [1, 3, 10])
+        with self.assertRaises(ValueError):
+            devices._targets(rows + [dict(rows[0], index=7, name='ghost m-1')])
+
     def test_mumu_without_global_or_version_suffix(self):
         root = Path('C:/Program Files/Netease/MuMuPlayer')
         manager = root / 'nx_main/MuMuManager.exe'
