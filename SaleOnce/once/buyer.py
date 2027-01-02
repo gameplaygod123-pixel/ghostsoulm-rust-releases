@@ -95,13 +95,19 @@ def mismatch(image: Image.Image, stage: str, kind: int, qty=REFERENCE_QTY) -> st
     try:
         for field, (x, y, right, bottom) in _BOXES[stage].items():
             full, reduced = _samples(stage, field, kind if field == "name" else 0)
-            if field=="icon" and stage in ("listing","purchase"):
+            strip = 0
+            if stage == "search" and field == "tab":
+                # The sidebar can show through the bottom two rows of the Buy
+                # tab. Keep the label and the active underline in the comparison.
+                strip = 2
+            elif field == "icon" and stage in ("listing", "purchase"):
                 # A 4 extends above the 5 used in the reference image.
                 # Read quantity from the text on the two dialogs instead.
-                strip=24 if stage=="purchase" else 20
-                bottom-=strip
-                full=full[:-2*strip]
-                reduced=tuple(t[:-strip] for t in reduced)
+                strip = 24 if stage == "purchase" else 20
+            if strip:
+                bottom -= strip
+                full = full[:-2 * strip]
+                reduced = tuple(t[:-strip] for t in reduced)
             if field=="unit" and stage in ("purchase","confirm"):
                 # Keep the resize filter clear of the adjacent total field.
                 y+=2

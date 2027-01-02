@@ -16,6 +16,26 @@ def sizes(image):
 
 
 class TimedBuyerChecks(unittest.TestCase):
+    def test_search_ignores_only_the_lower_tab_edge(self):
+        for kind in KINDS:
+            for image in sizes(buyer_image("search", kind)):
+                with self.subTest(kind=kind, size=image.size):
+                    scale = image.width // 960
+                    # The left category panel can show through below the Buy tab.
+                    edge = (56, 90, 138, 92)
+                    image.paste((77, 95, 116), tuple(scale*x for x in edge))
+                    self.assertEqual(buyer.mismatch(image, "search", kind), "")
+                    for other in set(KINDS) - {kind}:
+                        self.assertEqual(buyer.mismatch(image, "search", other), "name")
+                    for field, box in (("tab", (80, 89, 120, 90)),
+                                       ("tab", (80, 63, 110, 87)),
+                                       ("head", (365, 98, 430, 124)),
+                                       ("icon", (253, 150, 285, 186)),
+                                       ("name", (300, 155, 380, 176))):
+                        changed = image.copy()
+                        changed.paste("black", tuple(scale*x for x in box))
+                        self.assertEqual(buyer.mismatch(changed, "search", kind), field)
+
     def test_stage_kind_and_diagnostics_agree(self):
         for stage in POSITIONS:
             for actual in KINDS:
