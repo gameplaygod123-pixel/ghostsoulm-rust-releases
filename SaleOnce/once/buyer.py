@@ -63,6 +63,20 @@ def _samples(stage, field, kind):
     return full, reduced
 
 
+@lru_cache(maxsize=1)
+def _native_search_icon():
+    # Raw first-row MuMu pixels, without the 2x archive's interpolation border.
+    x, y, right, bottom = _BOXES["search"]["icon"]
+    try:
+        with Image.open(_DATA / "search-icon-540.png") as ref:
+            if ref.mode == "RGB" and ref.size == (right - x, bottom - y):
+                return np.asarray(ref, dtype=np.int16)
+    except (OSError, ValueError):
+        pass
+    # An unavailable extra sample must not disable the original checks.
+    return None
+
+
 def _same(a, b):
     # Rounding in the renderer differs by a few intensity levels. Never
     # average over the whole price, since one changed stroke can turn 0 into 3.
@@ -119,6 +133,13 @@ def mismatch(image: Image.Image, stage: str, kind: int, qty=REFERENCE_QTY) -> st
                     return field
                 continue
             region = image.crop((x-_PAD, y-_PAD, right+_PAD, bottom+_PAD)).convert("RGB")
+            if stage == "search" and field == "icon":
+                # All three chest types share the icon. A native match verifies
+                # only this field; the next field still checks the exact name.
+                icon = _native_search_icon()
+                pixels = np.asarray(region, dtype=np.int16)[_PAD:-_PAD, _PAD:-_PAD]
+                if icon is not None and _same(pixels, icon):
+                    continue
             if direct:
                 # MuMu archives enlarge the device's original RGB by 2x.
                 large = region.resize((region.width*2, region.height*2), Image.Resampling.BILINEAR)

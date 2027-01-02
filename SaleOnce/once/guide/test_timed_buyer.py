@@ -16,6 +16,27 @@ def sizes(image):
 
 
 class TimedBuyerChecks(unittest.TestCase):
+    def test_native_search_icon_still_requires_first_row_and_correct_name(self):
+        image = buyer_image("search", 2).resize((960, 540), Image.Resampling.BOX)
+        with Image.open(buyer._DATA / "search-icon-540.png") as icon:
+            self.assertEqual(icon.size, (50, 52))
+            image.paste(icon, (244, 141))
+        self.assertTrue(buyer.matches(image, "search", 2))
+        for other in (3, 4):
+            self.assertEqual(buyer.mismatch(image, "search", other), "name")
+        with patch.object(buyer, "_native_search_icon", return_value=None):
+            self.assertEqual(buyer.mismatch(image, "search", 2), "icon")
+        # Leave an intact icon on the next row, but exceed the RGB tolerance
+        # by just one level in a single channel of the first row.
+        image.paste(image.crop((244, 141, 294, 193)), (244, 204))
+        point = (269, 167)
+        r, g, b = image.getpixel(point)
+        step = 1 if r < 250 else -1
+        image.putpixel(point, (r + step * 5, g, b))
+        self.assertTrue(buyer.matches(image, "search", 2))
+        image.putpixel(point, (r + step * 6, g, b))
+        self.assertEqual(buyer.mismatch(image, "search", 2), "icon")
+
     def test_search_ignores_only_the_lower_tab_edge(self):
         for kind in KINDS:
             for image in sizes(buyer_image("search", kind)):
