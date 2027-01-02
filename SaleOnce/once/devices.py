@@ -26,6 +26,7 @@ _ROOTS = (
     Path("D:/MuMuPlayerGlobal"),
     Path("C:/Program Files/Netease/MuMuPlayerGlobal"),
     Path("C:/Program Files/Netease/MuMuPlayer-12.0"),
+    Path("C:/Program Files/Netease/MuMuPlayer"),
 )
 _MANAGER = "nx_main/MuMuManager.exe"
 _DLL = "nx_main/sdk/external_renderer_ipc.dll"

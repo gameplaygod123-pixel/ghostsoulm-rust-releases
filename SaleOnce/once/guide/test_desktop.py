@@ -3,12 +3,28 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 import io, json, sys, threading, unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import devices
 from desktop_worker import Progress, Halt, validate, parse, monitor
 
 class DesktopTests(unittest.TestCase):
+    def test_mumu_without_global_or_version_suffix(self):
+        root = Path('C:/Program Files/Netease/MuMuPlayer')
+        manager = root / 'nx_main/MuMuManager.exe'
+        sdk = root / 'nx_main/sdk/external_renderer_ipc.dll'
+        rows = {'7': dict(index='7', name='ghost m-1',
+                          is_process_started=True, is_android_started=True)}
+        with patch.object(Path, 'is_file', lambda p: p in (manager, sdk)), \
+             patch.object(Path, 'resolve', lambda p, strict=False: p), \
+             patch.object(devices.subprocess, 'run') as run:
+            run.return_value.stdout = json.dumps(rows).encode()
+            found = devices.discover()
+        self.assertEqual(run.call_args.args[0], [str(manager), 'info', '-v', 'all'])
+        self.assertEqual({n: d.index for n, d in found.items()}, {1: 7})
+
     def test_counters(self):
         with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as out:
             p=Progress(tmp,44,{2:(3,),3:(6,)})
