@@ -3,7 +3,7 @@ from pathlib import Path
 import argparse, contextlib, os, signal, sys, json, re, threading, time, msvcrt, ctypes
 from devices import discover
 from seller import NAMES, PRICE
-from flow import Session, Halt
+from flow import Session, Halt, selected_sellers
 from timed import TimedSession
 
 class Progress:
@@ -94,11 +94,18 @@ def parse(home,args):
     return a
 
 def validate(devices,serials):
-    if sorted(devices)!=list(range(1,11)):
-        raise Halt('ต้องเปิด ghost m-1 ถึง ghost m-10 ครบ')
-    expected=[f'index:{devices[n].index}' for n in range(1,11)]
-    if serials!=expected or len(set(serials))!=10:
-        raise Halt('โปรดเลือกครบ 10 จอ เรียง ghost m-1 ถึง ghost m-10 เท่านั้น')
+    # The desktop sends MuMu indices. They can differ from the number in
+    # ghost m-N. Never fill holes with unselected devices or change buyers.
+    lookup={f'index:{device.index}':n for n,device in devices.items()}
+    if len(lookup)!=len(devices) or len(serials)!=len(set(serials)):
+        raise Halt('พบจอซ้ำ กรุณาค้นหาจอใหม่แล้วเลือกอีกครั้ง')
+    if 1 not in devices or f'index:{devices[1].index}' not in serials:
+        raise Halt('กรุณาเปิดและเลือกจอ 1 (ghost m-1) เป็นผู้ซื้อคืนก่อนเริ่ม')
+    if any(serial not in lookup for serial in serials):
+        raise Halt('ไม่พบจอขายที่เลือกบางจอ กรุณาเปิดจอที่เลือกแล้วค้นหาจอใหม่')
+    selected={lookup[serial]:devices[lookup[serial]] for serial in serials}
+    sellers=selected_sellers(selected)
+    return {n:selected[n] for n in [1,*sellers]}
 
 @contextlib.contextmanager
 def exclusive(home):
@@ -133,8 +140,7 @@ def run(home,args,*,dry=False):
         watcher=threading.Thread(target=monitor,args=(opts.stop_file,stop),daemon=True)
         watcher.start()
         try:
-            devices=discover()
-            validate(devices,opts.serial)
+            devices=validate(discover(),opts.serial)
             options=dict(live=not dry,stop=stop,folder=home/'scratch/sale_history')
             if opts.scheduled:
                 session=TimedSession(devices,emit,gap=opts.gap,**options)
@@ -144,7 +150,8 @@ def run(home,args,*,dry=False):
             plan=session.scan()
             total=sum(map(len,plan.values()))
             boxes=sum(map(sum,plan.values()))
-            emit(f'จอ 1 ซื้อคืน • จอ 2–10 ขาย • {total} กอง • {boxes} กล่อง • วงเงิน {boxes*PRICE:,} ทอง')
+            selected=', '.join(map(str,plan))
+            emit(f'จอ 1 ซื้อคืน • จอขายที่เลือก {selected} • {total} กอง • {boxes} กล่อง • วงเงิน {boxes*PRICE:,} ทอง')
             emit('จำนวนกล่องรายกอง • '+' • '.join(f'จอ {n} '+ '/'.join(map(str,qs)) for n,qs in plan.items() if qs))
             if dry:
                 emit('ตรวจจออย่างเดียว • ไม่ส่งคำสั่งสัมผัสหรือซื้อขาย')

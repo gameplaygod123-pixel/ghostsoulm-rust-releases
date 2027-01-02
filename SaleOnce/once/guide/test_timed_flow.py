@@ -17,7 +17,7 @@ import seller
 
 class ClockSession(TimedSession):
     def __init__(self,folder):
-        super().__init__({},lambda line:None,live=True,folder=folder,gap=44)
+        super().__init__(dict.fromkeys(range(1,11)),lambda line:None,live=True,folder=folder,gap=44)
         self.remaining={n:(5,) for n in range(2,11)}
         self.lots={(k,n):5 for k in seller.NAMES for n in self.remaining}
         self.elapsed=0

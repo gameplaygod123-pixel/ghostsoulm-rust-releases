@@ -113,7 +113,7 @@ class SchedulingTests(unittest.TestCase):
 class DispatchTests(unittest.TestCase):
     def test_all_nine_submit_before_waiting_for_any_receipt(self):
         with TemporaryDirectory() as folder:
-            b=TimedSession({},gap=44,live=True,folder=Path(folder))
+            b=TimedSession(dict.fromkeys(range(1,11)),gap=44,live=True,folder=Path(folder))
             b.open_rows={n:() for n in range(2,11)}
             b.remaining={n:(5,) for n in b.open_rows}
             b.lots={(2,n):5 for n in b.open_rows}

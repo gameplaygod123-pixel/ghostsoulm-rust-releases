@@ -24,6 +24,17 @@ SELL_REFRESH_DELAYS = (1.35, 1.65, float('inf'))
 class Halt(RuntimeError):
     pass
 
+def selected_sellers(devices):
+    """Keep the real ghost m-N numbers, even for nonconsecutive selections."""
+    if 1 not in devices:
+        raise Halt('กรุณาเลือกจอ 1 (ghost m-1) เป็นผู้ซื้อคืนก่อนเริ่ม')
+    if len(devices)<2:
+        raise Halt('กรุณาเลือกจอขายเพิ่มอย่างน้อย 1 จอ จากจอ 2–10')
+    if (any(type(n) is not int or n not in range(1,11) for n in devices)
+            or len({d.index for d in devices.values()})!=len(devices)):
+        raise Halt('หมายเลขจอไม่ถูกต้องหรือซ้ำกัน กรุณาค้นหาจอใหม่')
+    return sorted(n for n in devices if n!=1)
+
 class Session:
     def __init__(self, devices, emit=print, *, live=False, stop=None, folder=None):
         self.d = devices
@@ -152,8 +163,7 @@ class Session:
         raise Halt(f'จอ {n} ปิดหน้าลงทะเบียนสินค้าราคา 0 ไม่สำเร็จหลังลอง 2 ครั้ง')
 
     def scan(self):
-        if set(self.d)!=set(range(1,11)) or len({d.index for d in self.d.values()})!=10:
-            raise Halt('ต้องเปิด ghost m-1 ถึง ghost m-10 ให้ครบและไม่ซ้ำ')
+        sellers=selected_sellers(self.d)
         def stock(n):
             try:
                 return s.inventory_sizes(self.seller_panel(n))
@@ -162,7 +172,7 @@ class Session:
         im = self.shot(1)
         if not s.buy_tab(im):
             raise Halt('ให้จอ 1 เปิดแท็บซื้อในตลาด')
-        counts=self.parallel(range(2,11),stock)
+        counts=self.parallel(sellers,stock)
         if not s.buy_tab(self.shot(1)):
             raise Halt('จอ 1 ออกจากแท็บซื้อระหว่างตรวจหีบ')
         self.record('scan',stock=counts,budget=sum(map(sum,counts.values()))*s.PRICE)
@@ -316,7 +326,7 @@ class Session:
             raise Halt('โหมดตรวจไม่ส่งคำสั่งซื้อหรือขาย')
         group=sorted(group)
         if (not group or k not in s.NAMES or len(set(group))!=len(group)
-                or any(n not in range(2,11) or (k,n) in self.sent for n in group)):
+                or any(n not in self.d or n not in range(2,11) or (k,n) in self.sent for n in group)):
             raise Halt('จอหรือชนิดหีบไม่ถูกต้อง หรือมีการยืนยันไปแล้ว')
         def validate(n):
             qty=self.lots.get((k,n))

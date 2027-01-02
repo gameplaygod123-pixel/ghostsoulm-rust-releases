@@ -26,13 +26,16 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(snap['purchased_listing_count'],2)
             self.assertEqual(snap['quantity'],9)
             self.assertEqual(snap['fast_schedule'][3]['status'],'skipped')
-    def test_wrong_buyer_or_missing_screen(self):
+    def test_buyer_is_screen_one_even_if_selection_is_reversed(self):
         d={n:SimpleNamespace(index=n) for n in range(1,11)}
         ids=[f'index:{n}' for n in d]
-        validate(d,ids)
-        with self.assertRaises(Halt):validate(d,ids[::-1])
+        self.assertEqual(validate(d,ids),d)
+        self.assertEqual(list(validate(d,ids[::-1])),list(d))
+        with self.assertRaisesRegex(Halt,'จอ 1'):validate(d,ids[1:])
+        with self.assertRaisesRegex(Halt,'จอขาย'):validate(d,ids[:1])
         d.pop(10)
         with self.assertRaises(Halt):validate(d,ids)
+        self.assertEqual(validate(d,ids[:-1]),d)
     def test_stop(self):
         with TemporaryDirectory() as tmp:
             root=Path(tmp)
