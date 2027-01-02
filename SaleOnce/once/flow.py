@@ -381,7 +381,7 @@ class Session:
     def _post_listing(self,n,k):
         self._submit(n,(k,n))
         # A slow post-confirm frame is not evidence that a tap failed.
-        im=self.wait(n,lambda a:self.registered(n,k,a),'รายการหลังลงขาย (จะไม่กดยืนยันซ้ำ)',30,2,
+        im=self.wait(n,lambda a:self.registered(n,k,a),f'รายการหลังลงขาย {s.NAMES[k]} {self.lots[k,n]} ชิ้น (จะไม่กดยืนยันซ้ำ) ',30,2,
                      read=self.seller_panel)
         im.save(self.log/f'listed-{k}-{n}.png')
         with self.lock:
@@ -608,7 +608,7 @@ class Session:
         pending={}
         while any(stock.values()):
             todo=[n for n,c in stock.items() if c and n not in pending]
-            self.emit('กำลังตรวจหีบและราคาก่อนลงขาย')
+            self.emit('ตรวจชื่อหีบ จำนวน และราคาต่อชิ้นก่อนลงขาย')
             pending.update(self.parallel(todo,self.prepare))
             k=min(pending.values())
             group=sorted(n for n,t in pending.items() if t==k)

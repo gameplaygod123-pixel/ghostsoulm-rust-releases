@@ -34,9 +34,11 @@ def corr(a,b):
     v = b - b.mean()
     return float((u*v).sum() / max(1, (float((u*u).sum())*float((v*v).sum()))**0.5))
 
-def same(a,b,rect,threshold=.93,delta=18):
-    src,dst = crop(a,rect),crop(b,rect)
+def _similar(src,dst,threshold,delta):
     return abs(float(src.mean()-dst.mean())) <= delta and corr(src,dst) >= threshold
+
+def same(a,b,rect,threshold=.93,delta=18):
+    return _similar(crop(a,rect),crop(b,rect),threshold,delta)
 
 def sell_tab(a):
     return same(a,ref('empty'),(192,61,351,92)) and same(a,ref('empty'),(687,63,744,90),.9)
@@ -136,52 +138,29 @@ def retry_editor(image,original,qty):
     return bool(np.abs(crop(a,rect)-expected).max()<=6)
 
 def preview(image,qty=REFERENCE_QTY):
-    """Return the actual kind only when title, buttons, icon and all numbers agree."""
-    if type(qty) is not int or qty<1: return None
-    original=image
-    if image.size == (960,540):
-        image=image.resize((1920,1080),Image.Resampling.BILINEAR)
-    a = frame(image)
-    b = ref('sell2')
-    if not all(same(a,b,r,.92) for r in (
-            (415,60,548,88),(354,110,412,167),(355,435,600,463),
-            (340,186,455,237),(342,269,468,342))):
+    """Identify a sale from the name, expected count and unit price only."""
+    if not market_digits.matches(image,'preview',qty):
         return None
-    fields=[(578,271,620,293)]  # unit price, always 1,000
-    if qty==REFERENCE_QTY:
-        fields.extend(((590,188,620,209),(578,214,620,236)))
-    elif not market_digits.matches(original,'preview',qty):
+
+    # Match the entire 1,000 field, including the space before the first digit.
+    unit = (578,271,620,293)
+    obs = market_digits.reference_crop(image,unit)
+    expected = crop(ref('sell2'),unit)
+    diff = np.abs(obs-expected).mean(2)
+    if corr(obs,expected)<.946 or np.max(diff)>46 or np.max(diff.mean(0))>9:
         return None
-    for rect in fields:
-        obs,expected = crop(a,rect),crop(b,rect)
-        # Check the worst five-pixel-wide patch, as well as the whole field.
-        # A single wrong digit must not be hidden by the surrounding whitespace.
-        diff = np.abs(obs-expected).mean(2)
-        if corr(obs,expected)<.946 or np.max(diff)>46 or np.max(diff.mean(0))>9:
-            return None
-    matches = [k for k in NAMES if same(a,ref('sell'+str(k)),(424,123,605,156),.945,8)]
+
+    name = (424,123,605,156)
+    actual = market_digits.reference_crop(image,name)
+    matches = [k for k in NAMES if _similar(actual,crop(ref(f'sell{k}'),name),.945,8)]
     return matches[0] if len(matches)==1 else None
 
 def listed(image,kind,qty=REFERENCE_QTY):
     if type(kind) is not int or kind not in NAMES:
         return False
-    if qty!=REFERENCE_QTY:
-        return listings(image,{kind:qty})==(kind,)
-    a = frame(image)
-    b = ref('listed'+str(kind))
-    # Only compare the first listing. Ignore the transient success toast.
-    # เกราะ and อาวุธ share the same long prefix and 0.927 correlation.
-    # Check the distinguishing suffix separately from the complete name.
-    return (sell_tab(a) and same(a,b,(27,154,74,196),.88)
-            and same(a,b,(84,152,225,175),.945,12)
-            and same(a,b,(157,152,225,175),.90,12)
-            and same(a,b,(286,164,350,191),.91)
-            and same(a,b,(411,163,509,189),.9)
-            and same(a,ref('listed2'),(134,500,184,527),.9))
+    return listings(image,{kind:qty})==(kind,)
 
-# Although the pitch is 77 pixels, digit antialiasing differs between rows.
-# timed2/3 store only the counter and the corresponding row's number fields
-# moved to first-row coordinates. The same chest and title templates apply.
+# Both modes use the same row reader, including five-item stacks.
 _ROW_PITCH = 77
 _COUNTERS = ('empty', 'listed2', 'timed2', 'timed3')
 
@@ -193,13 +172,8 @@ def _number_matches(a, b, rect, peak, column):
 
 def _row_kind(a, index, image, expected):
     row = a[index*_ROW_PITCH:]
-    digits = ref(_COUNTERS[index+1])
-    common = ref('listed2')
-    # Ignore the toast above the row. Verify the quantity label, entire
-    # price and cancel button. The reference row also has a fixed badge.
-    if not (same(row,common,(27,154,74,181),.94,10)
-            and same(row,common,(411,163,509,189),.96,10)):
-        return None
+    # เกราะ and อาวุธ share a long prefix. Require a unique name and suffix.
+    # This row only displays a total. Unit price was checked before submission.
     kinds = [k for k in NAMES
              if same(row,ref(f'listed{k}'),(84,152,225,175),.945,10)
              and same(row,ref(f'listed{k}'),(157,152,225,175),.90,10)]
@@ -207,14 +181,7 @@ def _row_kind(a, index, image, expected):
         return None
     kind=kinds[0]
     qty=REFERENCE_QTY if expected is None else expected.get(kind)
-    if type(qty) is not int or qty<1: return None
-    if qty==REFERENCE_QTY:
-        if not (same(row,common,(27,154,74,196),.94,10)
-                and _number_matches(row,digits,(60,181,78,203),35,13)
-                and _number_matches(row,digits,(84,181,159,204),16,4)
-                and _number_matches(row,digits,(266,164,374,191),24,6)):
-            return None
-    elif not market_digits.matches(image,'listed',qty,row=index):
+    if not market_digits.matches(image,'listed',qty,row=index):
         return None
     return kind
 

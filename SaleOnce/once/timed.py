@@ -108,7 +108,7 @@ class TimedSession(Session):
         self.reconcile()
         self.check_market()
         self.record('wave_start',sellers=screens)
-        self.emit('รอไอคอนหีบชัดและตรวจป๊อปอัปขาย • จอ '+', '.join(map(str,screens)))
+        self.emit('ตรวจชื่อหีบ จำนวน และราคาต่อชิ้นก่อนลงขาย • จอ '+', '.join(map(str,screens)))
         kinds=self.parallel(screens,self.prepare)
         for k in sorted(set(kinds.values())):
             group=[n for n in screens if kinds[n]==k]

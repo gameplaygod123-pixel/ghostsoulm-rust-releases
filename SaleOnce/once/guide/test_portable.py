@@ -11,10 +11,12 @@ from PIL import Image
 _source = Path(__file__).resolve().parents[1]
 if (_source / "buyer.py").is_file():
     sys.path.insert(0, str(_source))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import balance
 import buyer
 import seller
+from test_timed_seller import panel
 
 
 ONCE = Path(buyer.__file__).resolve().parent
@@ -104,9 +106,9 @@ class PortableChecks(unittest.TestCase):
             with self.subTest(kind=kind):
                 preview = seller_image(f"sell{kind}")
                 self.assertEqual(seller.preview(preview, 5), kind)
-                preview.paste((120, 120, 120), (590, 214, 620, 236))
-                self.assertIsNone(seller.preview(preview))
-                listed = seller_image(f"listed{kind}")
+                preview.paste((120, 120, 120), (538, 212, 618, 238))
+                self.assertEqual(seller.preview(preview), kind)
+                listed = panel((kind,))
                 self.assertFalse(seller.empty(listed))
                 self.assertEqual([k for k in KINDS if seller.listed(listed, k, 5)], [kind])
 

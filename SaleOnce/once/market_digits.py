@@ -1,22 +1,17 @@
-"""Numeric fields of 960x540 market items. Never inspect wallet balances.
-
-Only sellers validate the computed total. Buyers read quantity on the
-purchase and confirmation dialogs. Coordinates are native pixel edges.
-"""
+"""Quantity recognition for 960x540 market dialogs and posted rows."""
 from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-# (first quantity digit center x, y), (first total digit center x, y),
-# digit spacing, and the reference crop of the amount field.
-# Centers here are for single-digit quantities.
-_FIELDS = {
-    "purchase": ((759.8, 151), None, 7.7, None),
-    "confirm": ((612.6, 199), None, 7.7, None),
-    "preview": ((612.6, 199), (585.3, 225), 7.7, (538, 212, 618, 238)),
-    "listed": ((133.5, 193), (303.6, 176.5), 9.1, (266, 164, 374, 191)),
+# Single-digit quantity center and spacing in each view.
+_QUANTITY = {
+    "purchase": (759.8, 151, 7.7),
+    "confirm": (612.6, 199, 7.7),
+    "preview": (612.6, 199, 7.7),
+    # The left-aligned count uses the dialog font, not the larger total font.
+    "listed": (133.5, 193, 7.7),
 }
 _ROOT = Path(__file__).parent
 
@@ -27,6 +22,15 @@ def _crop(im, rect):
         return im.crop(rect).convert("RGB")
     return im.crop((2*x,2*y,2*r,2*b)).convert("RGB").resize(
         (r-x,b-y), Image.Resampling.BILINEAR)
+
+
+def reference_crop(im, rect):
+    """Match the installed seller samples without sampling adjacent fields."""
+    patch = _crop(im, rect)
+    if im.width == 960:
+        patch = patch.resize((patch.width*2,patch.height*2),Image.Resampling.BILINEAR).resize(
+            patch.size,Image.Resampling.BILINEAR)
+    return np.asarray(patch,dtype=np.float32)
 
 
 def _unit(a):
@@ -62,16 +66,6 @@ def _scores(a, x, y, pitch):
     return (_unit(samples.reshape(25,-1)) @ _glyphs().T).max(0)
 
 
-# Suffix windows include the separator and all three terminal zeros.
-# Native and historical double-sized images have different antialiasing.
-@lru_cache(maxsize=7)
-def _reference(stage, row):
-    rect = _FIELDS[stage][-1]
-    key = "sell2" if stage == "preview" else ("listed2", "timed2", "timed3")[row]
-    with Image.open(_ROOT / "seller-data" / (key+".png")) as im:
-        return np.asarray(im.crop(rect).convert("RGB"), dtype=np.float32)
-
-
 def _digits(a, start, y, pitch, text):
     for i, ch in enumerate(text):
         x = start + i*pitch
@@ -101,12 +95,11 @@ def editor_quantity(im, qty):
 
 
 def _quantity(im, stage, text, row):
-    (x, y), _, pitch, _ = _FIELDS[stage]
+    x, y, pitch = _QUANTITY[stage]
     y += 77*row
     if stage == "listed":
         # The quantity is left aligned after the Thai label.
         left, right = 127, 160
-        pitch = 8.4
     else:
         x -= pitch*(len(text)-1)
         right = 767 if stage == "purchase" else 619
@@ -123,62 +116,14 @@ def _quantity(im, stage, text, row):
             _digits(a,x-left,10,pitch,text))
 
 
-def _suffix(rgb, ref, start, offset):
-    # Centered prices move by half a character when an extra digit appears.
-    if offset == 0:
-        diff = np.abs(rgb[:,start:] - ref[:,start:])
-        return bool(diff.max() < 36 and diff.mean((0,2)).max() < 9)
-    for dx in {int(np.floor(offset)),int(np.ceil(offset))}:
-        suffix = rgb[:,start+dx:]
-        expected = ref[:,start:-dx]
-        diff = np.abs(suffix-expected)
-        if diff.max()<52 and diff.mean((0,2)).max()<11:
-            return True
-    return False
-
-
-def _total(im, stage, text, row):
-    _, (x, y), pitch, (left, top, right, bottom) = _FIELDS[stage]
-    rect = (left,top+77*row,right,bottom+77*row)
-    patch = _crop(im,rect)
-    if im.width==960:
-        # Compare with the same reconstruction as the installed price samples.
-        patch = patch.resize((patch.width*2,patch.height*2),Image.Resampling.BILINEAR).resize(
-            patch.size,Image.Resampling.BILINEAR)
-    rgb = np.asarray(patch,dtype=np.float32)
-    ref = _reference(stage,row)
-    listed = stage == "listed"
-    extra = pitch*(len(text)-1)
-    shift = extra/2 if listed else 0
-    begin = x - left - extra + shift
-    suffix = {"listed":309, "preview":590}[stage]-left
-    if not _suffix(rgb,ref,suffix,shift):
-        return False
-    end = int(begin-pitch*.5-1)
-    if listed:
-        if np.max(np.abs(rgb[:,:end]-ref[:,:end])) > 35:
-            return False
-        ink = ref[:, -4:].mean((1,2))[:,None] - rgb.mean(2)
-    else:
-        # A popup is right aligned. Its gold symbol moves with the amount.
-        coin = ref[:,:int(x-left-pitch/2-1)]
-        if not any(np.max(np.abs(rgb[:,:coin.shape[1]-dx] - coin[:,dx:])) < 48
-                   for dx in {int(np.floor(extra)),int(np.ceil(extra))}):
-            return False
-        ink = 254 - rgb.mean(2)
-    return _digits(ink,begin,y-top,pitch,text)
-
-
 def matches(image,stage,qty,row=0):
-    """Check quantity on both sides, plus the total on seller screens only."""
+    """Verify the expected count independently of the displayed total."""
     if (not isinstance(image,Image.Image) or image.size not in ((960,540),(1920,1080))
-            or type(stage) is not str or stage not in _FIELDS
+            or type(stage) is not str or stage not in _QUANTITY
             or type(qty) is not int or not 1<=qty<=999
             or type(row) is not int or not 0<=row<=(2 if stage=="listed" else 0)):
         return False
-    text = str(qty)
     try:
-        return bool(_quantity(image,stage,text,row)
-                    and (stage in ("purchase","confirm") or _total(image,stage,text,row)))
+        return bool(_quantity(image,stage,str(qty),row))
     except (OSError,ValueError,IndexError):
         return False

@@ -50,25 +50,35 @@ class TimedSellerChecks(unittest.TestCase):
                     else:
                         self.assertEqual(seller.inventory(image), remaining)
 
-    def test_each_row_requires_icon_name_quantity_price_and_cancel(self):
+    def test_each_row_requires_name_and_quantity(self):
         for index in range(3):
             y = 77 * index
-            for rect in ((32, 154, 65, 192), (157, 152, 180, 175),
-                         (65, 185, 75, 201), (129, 186, 138, 200),
-                         (332, 169, 341, 185), (431, 165, 488, 185)):
+            for rect in ((157, 152, 180, 175), (129, 186, 138, 200)):
                 with self.subTest(index=index, rect=rect):
                     image = panel((4, 3, 2))
                     x, t, r, b = rect
                     image.paste((210, 210, 210), (x, t+y, r, b+y))
                     self.assertIsNone(seller.listings(image))
 
-    def test_price_with_changed_last_digit(self):
-        for index in range(3):
-            image = panel((4, 3, 2))
-            y = 77 * index
-            # Replace the final zero with the leading five, preserving the row.
-            image.paste(image.crop((299, 169+y, 308, 186+y)), (332, 169+y))
-            self.assertIsNone(seller.listings(image))
+    def test_posted_rows_ignore_icon_badge_total_and_cancel(self):
+        for kinds in ((4,), (4, 3, 2)):
+            image = panel(kinds)
+            for index in range(len(kinds)):
+                y = 77 * index
+                # Hide the icon with its badge, the total and the cancel button.
+                image.paste("black", (25, 148+y, 80, 204+y))
+                image.paste("black", (250, 148+y, 513, 204+y))
+            for frame in (image, image.resize((1920, 1080), Image.Resampling.BILINEAR)):
+                with self.subTest(kinds=kinds, resolution=frame.size):
+                    self.assertEqual(seller.listings(frame), kinds)
+                    expected = dict.fromkeys(kinds, 5)
+                    self.assertEqual(seller.listings(frame, expected), kinds)
+                    expected[kinds[-1]] = 10
+                    self.assertIsNone(seller.listings(frame, expected))
+                    if len(kinds) == 1:
+                        self.assertTrue(seller.listed(frame, 4, 5))
+                        self.assertFalse(seller.listed(frame, 3, 5))
+                        self.assertFalse(seller.listed(frame, 4, 10))
 
     def test_counter_must_agree_with_all_visible_rows(self):
         for actual, shown in (((4, 3, 2), (4, 3)), ((3, 2), (3,)), ((2,), ()), ((), (2,))):

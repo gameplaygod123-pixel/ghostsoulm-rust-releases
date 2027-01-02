@@ -165,7 +165,10 @@ def run(home,args,*,dry=False):
             if progress:progress({'event':'error'})
             if session:
                 session.record('stopped',reason=str(e))
-                emit(f'ยืนยันขายแล้ว {len(session.confirmed)} กอง รับของแล้ว {len(session.receipts)} กอง')
+                emit(f'ตรวจพบรายการหลังลงขายแล้ว {len(session.confirmed)} กอง รับของแล้ว {len(session.receipts)} กอง')
+                pending=sorted(key[1] for key in session.sent-session.confirmed if len(key)==2)
+                if pending:
+                    emit('ยังตรวจผลขายไม่ได้ • จอ '+', '.join(map(str,pending))+' • ของอาจลงตลาดแล้ว')
                 if session.sent:emit('ตรวจรายการค้างและของที่ได้รับก่อนเริ่มใหม่ ระบบไม่กดยืนยันซ้ำหรือยกเลิกของในตลาดเอง')
             raise
         finally:

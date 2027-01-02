@@ -10,6 +10,7 @@ _ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(_ROOT))
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 import market_digits as md
+import seller
 from test_portable import buyer_image, seller_image
 from test_timed_seller import panel
 
@@ -118,8 +119,28 @@ class MarketDigitsTests(unittest.TestCase):
                         self.assertFalse(md.matches(im,stage,5,row))
                         self.assertFalse(md.matches(im,stage,qty%9+1,row))
 
-    def test_only_sellers_require_total_to_match_count(self):
-        # Make a 4 next to a total of 5,000. Buyer still reads exactly four.
+    def test_compact_posted_quantity_on_all_rows(self):
+        # At 960x540 the second digit in a real ten-stack sits further left
+        # than the old synthetic spacing. Keep the wider samples above, too.
+        with Image.open(_ROOT/"market-data"/"digits.png") as f:
+            glyphs = f.convert("L")
+        kinds = (4, 3, 2)
+        rgb = np.array(panel(kinds), dtype=np.float32)
+        for y in (0, 77, 154):
+            rgb[148+y:204+y,25:80] = 0
+            rgb[148+y:204+y,250:513] = 0
+            rgb[182+y:204+y,128:159] = 198
+            _render(rgb, glyphs, "10", 132.75, 193+y, 7.7, .64)
+        image = Image.fromarray(rgb.astype(np.uint8))
+        for size in ((960,540), (1920,1080)):
+            frame = image.resize(size, Image.Resampling.BILINEAR)
+            self.assertEqual(seller.listings(frame, dict.fromkeys(kinds,10)), kinds)
+            for row in range(3):
+                for wrong in (1, 11, 18, 100):
+                    self.assertFalse(md.matches(frame, "listed", wrong, row))
+
+    def test_count_is_independent_of_total_in_every_view(self):
+        # Changing only the quantity must change the match even with a stale total.
         for stage,image,row in _images():
             with self.subTest(stage=stage,row=row):
                 p=image.resize((960,540),Image.Resampling.BOX)
@@ -128,10 +149,10 @@ class MarketDigitsTests(unittest.TestCase):
                 rect={"purchase":(725,142,767,161),"preview":(577,190,619,209),
                       "confirm":(577,190,619,209),"listed":(128,182+y,159,204+y)}[stage]
                 p.paste(four.crop(rect),rect)
-                self.assertEqual(md.matches(p,stage,4,row),stage in ("purchase","confirm"))
+                self.assertTrue(md.matches(p,stage,4,row))
                 self.assertFalse(md.matches(p,stage,5,row))
 
-    def test_only_sellers_require_total_suffix(self):
+    def test_total_suffix_never_blocks_quantity(self):
         for stage,image,row in _images():
             p=image.resize((960,540),Image.Resampling.BOX)
             y=77*row
@@ -142,7 +163,36 @@ class MarketDigitsTests(unittest.TestCase):
                     im=simulate(p,stage,qty,row)
                     self.assertTrue(md.matches(im,stage,qty,row))
                     im.paste((231,231,231),(x,t,x+8,t+13))
-                    self.assertEqual(md.matches(im,stage,qty,row),stage in ("purchase","confirm"))
+                    self.assertTrue(md.matches(im,stage,qty,row))
+
+    def test_preview_uses_only_name_quantity_and_unit_price(self):
+        # Omit all other pixels, including both coins, total, fees and controls.
+        fields = {"name": (420,119,609,160), "quantity": (574,186,622,211),
+                  "unit": (577,268,623,296)}
+        five = seller_image("sell2")
+        for qty in (5, 10):
+            source = five if qty == 5 else simulate(five, "preview", qty)
+            dialog = Image.new("RGB", source.size, "white")
+            for rect in fields.values():
+                dialog.paste(source.crop(rect), rect)
+            with self.subTest(qty=qty):
+                self.assertEqual(seller.preview(dialog, qty), 2)
+                archive = dialog.resize((1920,1080), Image.Resampling.BILINEAR)
+                self.assertEqual(seller.preview(archive, qty), 2)
+                self.assertIsNone(seller.preview(dialog, qty + 1))
+                # Swap in the 5,000 from the reference total as a wrong unit price.
+                wrong = dialog.copy()
+                wrong.paste(five.crop((578,214,620,236)), (578,271))
+                self.assertIsNone(seller.preview(wrong, qty))
+                # Do not accept 11,000 just because the last digits match.
+                extra = dialog.copy()
+                extra.paste(dialog.crop((581,271,589,293)), (573,271))
+                self.assertIsNone(seller.preview(extra, qty))
+            for field, rect in fields.items():
+                with self.subTest(qty=qty, missing=field):
+                    missing = dialog.copy()
+                    missing.paste("white", rect)
+                    self.assertIsNone(seller.preview(missing, qty))
 
     def test_invalid_input_and_row(self):
         p=panel((2,))
