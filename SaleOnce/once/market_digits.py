@@ -86,6 +86,20 @@ def _digits(a, start, y, pitch, text):
     return True
 
 
+def editor_quantity(im, qty):
+    """Check the right-aligned count in the gray MAX field before a retry."""
+    if type(qty) is not int or not 1<=qty<=999:
+        return False
+    text=str(qty)
+    rgb=np.asarray(_crop(im,(807,137,850,157)),dtype=np.float32)
+    ink=235-rgb.mean(2)
+    pitch=7.7
+    x=843.5-807-pitch*(len(text)-1)
+    return bool(np.ptp(rgb,axis=2).max()<30
+                and np.abs(ink[:,:round(x-pitch/2-1)]).max()<20
+                and _digits(ink,x,9.5,pitch,text))
+
+
 def _quantity(im, stage, text, row):
     (x, y), _, pitch, _ = _FIELDS[stage]
     y += 77*row

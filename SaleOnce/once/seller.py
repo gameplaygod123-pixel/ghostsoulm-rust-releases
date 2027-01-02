@@ -110,6 +110,31 @@ def editor(image):
             and corr(a[48:92,112:155],b[48:92,112:155]) > .86
             and corr(a[459:485,701:739],b[459:485,701:739]) > .75)
 
+def retry_editor(image,original,qty):
+    """Only the unchanged chest form can reopen review. Never submit here."""
+    if not editor(image) or loading(image):
+        return False
+    a=frame(image)
+    # Compare the chest title against this seller's original form, not
+    # the example item. The same controls serve all three chest kinds.
+    if not same(a,frame(original),(175,46,409,77),.98,4):
+        return False
+    template=ref('filled-editor')
+    if not all(same(a,template,r,.96,9) for r in (
+            (581,48,728,71),(457,137,560,193),(754,447,855,489))):
+        return False
+    if not market_digits.editor_quantity(image,qty):
+        return False
+    # Check the entire digit area, including blank space left of 1,000.
+    rect=(690,174,850,195)
+    expected=crop(template,rect)
+    if image.width==1920:
+        # Double-sized archives are reconstructed from the native frame.
+        patch=Image.fromarray(expected.astype('uint8'))
+        expected=np.asarray(patch.resize((320,42),Image.Resampling.BILINEAR).resize(
+            patch.size,Image.Resampling.BILINEAR),dtype=np.float32)
+    return bool(np.abs(crop(a,rect)-expected).max()<=6)
+
 def preview(image,qty=REFERENCE_QTY):
     """Return the actual kind only when title, buttons, icon and all numbers agree."""
     if type(qty) is not int or qty<1: return None

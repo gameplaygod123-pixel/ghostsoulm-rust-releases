@@ -242,6 +242,48 @@ class Session:
             self.seller_panel(n)
         raise Halt(f'จอ {n} เปิดหีบช่องแรกไม่สำเร็จหลังลอง 2 ครั้ง')
 
+    def open_sale_preview(self,n,qty):
+        # This is the form's review button. The separate final listing
+        # button is only pressed by _submit after the group barrier.
+        if not self.live or n==1 or n not in self.d:
+            raise Halt('เปิดป๊อปอัปได้เฉพาะจอขายที่เลือกในโหมดทำงานจริง')
+        original=self.wait(n,s.editor,'แป้นตัวเลข')
+        self.tap(n,804,468,.4)
+        started=time.monotonic()
+        deadline=started+10
+        retry_at=started+1
+        attempts=1
+        previous=None
+        seen_preview=False
+        ready=False
+        while True:
+            im=self.shot(n)
+            kind=s.preview(im,qty)
+            now=time.monotonic()
+            if kind is not None:
+                if previous==kind:
+                    return kind,im
+                seen_preview=True
+            previous=kind
+            if now>=deadline:
+                im.save(self.log/f'check-{n}-{time.time_ns()}.png')
+                raise Halt(f'จอ {n} ตรวจป๊อปอัปขาย {qty} ชิ้น ราคาชิ้นละ {s.PRICE:,} ทอง '
+                           f'ไม่ผ่านภายใน 10 วินาที • กดเปิด {attempts} ครั้ง ยังไม่ยืนยันขาย')
+            if (not seen_preview and attempts<3 and retry_at<=now<deadline-1
+                    and s.retry_editor(im,original,qty)):
+                if ready:
+                    self.tap(n,804,468,.4)
+                    attempts+=1
+                    self.record('seller_preview_retry',screen=n,attempt=attempts,quantity=qty)
+                    self.emit(f'จอ {n} • ยังอยู่หน้ากรอกราคา เปิดป๊อปอัปขายอีกครั้ง ({attempts}/3)')
+                    retry_at=time.monotonic()+1.6
+                    ready=False
+                    continue
+                ready=True
+            else:
+                ready=False
+            self.pause(SELL_POLL if ready else .23)
+
     def prepare(self,n):
         self.open_chest_editor(n)
         qty=self.remaining[n][0]
@@ -249,11 +291,7 @@ class Session:
             if not s.editor(self.shot(n)):
                 raise Halt(f'จอ {n} หน้าใส่ราคาเปลี่ยน')
             self.tap(n,x,y,.23)
-        self.wait(n,s.editor,'แป้นตัวเลข')
-        self.tap(n,804,468,.4)  # Only opens the review dialog.
-        im=self.wait(n,lambda a:s.preview(a,qty) is not None,
-                     f'ตรวจชนิด จำนวน {qty} ยอด {qty*s.PRICE:,} และราคาต่อชิ้น {s.PRICE:,} ',10,2)
-        k=s.preview(im,qty)
+        k,im=self.open_sale_preview(n,qty)
         if (k,n) in self.sent:
             raise Halt(f'พบกองซ้ำจอ {n} ชนิด {s.NAMES[k]}')
         self.lots[k,n]=qty
