@@ -79,6 +79,26 @@ def stock(image):
         raise ValueError('ยืนยันรายการขายทั้งหมดหรือหมวดกล่องไม่ได้')
     return len(stack_sizes(image))
 
+def unpriced_editor(image):
+    """Recognize an unsubmitted sell form. Never use this to enter a price."""
+    if not isinstance(image,Image.Image) or image.size not in ((960,540),(1920,1080)):
+        return False
+    # Most frames are normal seller panels. Avoid decoding a full frame
+    # unless the top-left corner of the red close button is visible.
+    scale=image.width//960
+    if image.mode=='RGB':
+        r,g,b=image.getpixel((855*scale,31*scale))
+        if r<180 or g>123 or b>110:
+            return False
+    a=frame(image)
+    blank=ref('blank-editor')
+    # Dialog heading, X, labels, keypad, MAX, reset, zero total and zero
+    # unit price. The item on the left may be unrelated to the sale.
+    return all(same(a,blank,r,.96,7) for r in (
+        (854,29,879,53),(581,48,728,71),(457,137,561,193),
+        (454,394,522,427),(691,453,733,484),(771,391,836,426),
+        (737,89,843,113),(766,176,848,194)))
+
 def editor(image):
     a = frame(image)
     b = ref('sell2')

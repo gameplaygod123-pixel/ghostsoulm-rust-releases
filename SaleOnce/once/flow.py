@@ -75,11 +75,12 @@ class Session:
         self.d[n].tap(x,y)
         self.pause(delay)
 
-    def wait(self,n,predicate,description,timeout=12,stable=1):
+    def wait(self,n,predicate,description,timeout=12,stable=1,*,read=None):
+        capture=read or self.shot
         deadline=time.monotonic()+timeout
         matches=0
         while True:
-            im=self.shot(n)
+            im=capture(n)
             matches=matches+1 if predicate(im) else 0
             if matches>=stable:
                 return im
@@ -117,12 +118,45 @@ class Session:
                 result[pending[job]]=job.result()
         return {n:result[n] for n in ids}
 
+    def seller_panel(self,n):
+        """Read a seller tab only when no editor or confirmation is expected."""
+        im=self.shot(n)
+        if not self.live or n not in range(2,11) or not s.unpriced_editor(im):
+            return im
+        for attempt in (1,2):
+            # If a transition, confirmation or entered price replaced the
+            # empty editor, leave the new screen entirely to the caller.
+            self.pause(SELL_POLL)
+            im=self.shot(n)
+            if not s.unpriced_editor(im):
+                return im
+            self.tap(n,867,41,.25)
+            self.record('seller_editor_close',screen=n,attempt=attempt)
+            self.emit(f'จอ {n} • พบหน้าลงทะเบียนสินค้าราคา 0 • กดปิดครั้งที่ {attempt} แล้วตรวจรายการขายใหม่')
+            deadline=time.monotonic()+1.8
+            stable=0
+            while True:
+                im=self.shot(n)
+                stable=stable+1 if s.sell_tab(s.frame(im)) else 0
+                if stable>=2:
+                    # Navigation alone proves nothing about any sale. The
+                    # caller must still check the actual rows or inventory.
+                    self.record('seller_panel_restored',screen=n,attempt=attempt)
+                    return im
+                if time.monotonic()>=deadline:
+                    break
+                self.pause(SELL_POLL)
+            if not s.unpriced_editor(im):
+                return im
+        im.save(self.log/f'unresolved-{n}.png')
+        raise Halt(f'จอ {n} ปิดหน้าลงทะเบียนสินค้าราคา 0 ไม่สำเร็จหลังลอง 2 ครั้ง')
+
     def scan(self):
         if set(self.d)!=set(range(1,11)) or len({d.index for d in self.d.values()})!=10:
             raise Halt('ต้องเปิด ghost m-1 ถึง ghost m-10 ให้ครบและไม่ซ้ำ')
         def stock(n):
             try:
-                return s.inventory_sizes(self.shot(n))
+                return s.inventory_sizes(self.seller_panel(n))
             except ValueError as e:
                 raise Halt(f'จอ {n} {e}') from e
         im = self.shot(1)
@@ -175,13 +209,32 @@ class Session:
         except ValueError:
             return False
 
-    def prepare(self,n):
+    def open_chest_editor(self,n):
         # The success toast covers the first icon for several frames. Never
         # open and close the editor just to identify the next box.
-        self.wait(n,lambda im:self.ready_stock(n,im),'หีบช่องแรกและจำนวนที่ถูกต้อง',9,2)
+        previous=None
+        def stable_form(im):
+            nonlocal previous
+            form='chest' if s.editor(im) else 'other' if s.unpriced_editor(im) else None
+            stable=form is not None and form==previous
+            previous=form
+            return stable
+        for attempt in (1,2):
+            self.wait(n,lambda im:self.ready_stock(n,im),'หีบช่องแรกและจำนวนที่ถูกต้อง',9,2,
+                      read=self.seller_panel)
+            self.tap(n,587,135,.42)
+            previous=None
+            self.wait(n,stable_form,'หน้าใส่ราคา',8)
+            if previous=='chest':
+                return
+            # A different item opened. Recheck the panel and stock from
+            # scratch before trying the first chest again. Never type here.
+            self.seller_panel(n)
+        raise Halt(f'จอ {n} เปิดหีบช่องแรกไม่สำเร็จหลังลอง 2 ครั้ง')
+
+    def prepare(self,n):
+        self.open_chest_editor(n)
         qty=self.remaining[n][0]
-        self.tap(n,587,135,.42)
-        self.wait(n,s.editor,'หน้าใส่ราคา',8,2)
         for x,y in ((730,146),(712,468),(730,185),(804,408),(465,408),(655,468),(655,468),(655,468)):
             if not s.editor(self.shot(n)):
                 raise Halt(f'จอ {n} หน้าใส่ราคาเปลี่ยน')
@@ -280,7 +333,8 @@ class Session:
     def _post_listing(self,n,k):
         self._submit(n,(k,n))
         # A slow post-confirm frame is not evidence that a tap failed.
-        im=self.wait(n,lambda a:self.registered(n,k,a),'รายการหลังลงขาย (จะไม่กดยืนยันซ้ำ)',30,2)
+        im=self.wait(n,lambda a:self.registered(n,k,a),'รายการหลังลงขาย (จะไม่กดยืนยันซ้ำ)',30,2,
+                     read=self.seller_panel)
         im.save(self.log/f'listed-{k}-{n}.png')
         with self.lock:
             self.confirmed.add((k,n))
@@ -445,7 +499,7 @@ class Session:
         if not 0<=received<=len(still_open):
             raise Halt('จำนวนที่จ่ายเกินกองที่ลงขาย')
         def state(n):
-            im=self.shot(n)
+            im=self.seller_panel(n)
             if s.empty(im): return 'empty'
             if s.listed(im,k,self.lots[k,n]): return 'listed'
             return 'unknown'
@@ -468,6 +522,11 @@ class Session:
             else:
                 candidate=None
             if time.monotonic()>=deadline:
+                unknown=[n for n,v in rows.items() if v=='unknown']
+                if unknown:
+                    for n in unknown:
+                        self.shot(n).save(self.log/f'unresolved-{n}.png')
+                    raise Halt('อ่านรายการขายไม่ได้ • จอ '+', '.join(map(str,unknown)))
                 raise Halt('จำนวนรายการฝั่งขายไม่ตรงยอดที่จ่าย หยุดก่อนซื้อเพิ่ม')
             if (len(gone)<received and 'unknown' not in rows.values()
                     and attempts<len(SELL_REFRESH_DELAYS) and time.monotonic()>=refresh):

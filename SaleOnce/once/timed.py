@@ -49,7 +49,7 @@ class TimedSession(Session):
         attempts=0
         candidate=None
         while True:
-            rows=self.parallel(watched,lambda n:self.seller_rows(n,self.shot(n)))
+            rows=self.parallel(watched,lambda n:self.seller_rows(n,self.seller_panel(n)))
             missing=[]
             unknown=[]
             for n,actual in rows.items():
@@ -80,6 +80,8 @@ class TimedSession(Session):
             if now>=deadline:
                 for n in unknown or watched:
                     self.shot(n).save(self.log/f'unresolved-{n}.png')
+                if unknown:
+                    raise Halt('อ่านรายการขายไม่ได้ • จอ '+', '.join(map(str,unknown)))
                 raise Halt('รายการฝั่งขายไม่ตรงยอดจ่ายของชุดนี้ หยุดก่อนเริ่มชุดถัดไป')
             # A seller may already show a completed transaction while a
             # different screen still needs refreshing. Leave cleared rows alone.
